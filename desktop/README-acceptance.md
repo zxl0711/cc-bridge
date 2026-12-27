@@ -103,3 +103,22 @@ symbolic links and Windows directory junctions using only disposable fixtures.
 Managed local shell on Windows must currently refuse execution; do not claim
 Windows command sandbox support or enable unrestricted shell as a workaround.
 Portable build CI does not constitute native Windows runtime acceptance.
+
+### Disposable Windows project fixture
+
+From the repository root, in a normal native PowerShell terminal, run:
+
+```powershell
+.\desktop\scripts\acceptance-fixture.ps1
+```
+
+Authorize only the printed project directory. Verify the exact marker through
+remote Claude Code and local MCP; then create and edit a harmless file and
+verify its physical contents. Reads or writes to the outside sibling
+(including absolute paths, `../outside/outside.txt`,
+`outside-junction/outside.txt`, and the optional `outside-link`) must be
+refused. Confirm the synthetic outside file is unchanged. If the link
+fixture could not be created, mark that specific case BLOCKED; do not elevate
+or turn on Developer Mode. Test exclusions using `excluded/hidden.txt`,
+and confirm Windows managed shell remains unavailable. Do not alter execution
+policy, security settings or real project permissions to run a test.
