@@ -210,7 +210,7 @@ export function CcPane({
       data-cc-panel
       className={`${active ? "flex" : "hidden"} cc-conversation-panel h-full min-h-0 flex-col overflow-hidden`}
     >
-      <CcPaneHead
+      <CcPaneHead paneActive={active}
         onToggleSidebar={onToggleSidebar} sidebarExpanded={sidebarExpanded} compact={compact}
         onFind={() => setFindRequest((n) => n + 1)}
         connectionStatus={probing ? "检查连接中…" : session.probe?.found === false ? (wakeOnRetry ? "点击重试可唤醒服务器" : "环境不可用") : session.probe?.found ? "Claude Code 可用" : undefined}

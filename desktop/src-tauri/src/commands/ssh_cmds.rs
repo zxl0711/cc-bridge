@@ -131,6 +131,44 @@ pub struct SshConnectArgs {
     /// Only explicit user actions may request a Wake POST.
     #[serde(default)]
     pub wake: bool,
+    /// Ephemeral interactive OAuth flow; not a reusable terminal or startup command.
+    #[serde(default, rename = "loginMode")]
+    pub login_mode: Option<ClaudeLoginMode>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ClaudeLoginMode {
+    LocalBrowser,
+    RemoteBrowser,
+}
+
+impl ClaudeLoginMode {
+    fn command(self) -> String {
+        match self {
+            Self::LocalBrowser => {
+                // Let the installed official CLI create the OAuth URL and accept
+                // the code. Do not use a proxy, shared token or alternate API.
+                let script = "unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY; export BROWSER=/bin/false; if command -v timeout >/dev/null 2>&1; then exec timeout --foreground 600 claude auth login; else exec claude auth login; fi";
+                format!("exec bash -lc {}", shell_quote(script))
+            }
+            Self::RemoteBrowser => "exec /usr/bin/python3 -I /usr/local/lib/cc-bridge/oauth_browser.py session".into(),
+        }
+    }
+
+    fn ssh_options(self) -> Vec<String> {
+        let mut options = vec![
+            "-o".into(), "ForwardAgent=no".into(),
+            "-o".into(), "ForwardX11=no".into(),
+            "-o".into(), "ControlMaster=no".into(),
+            "-o".into(), "ControlPath=none".into(),
+            "-o".into(), "ExitOnForwardFailure=yes".into(),
+        ];
+        if self == Self::RemoteBrowser {
+            options.extend(["-L".into(), "127.0.0.1:6080:127.0.0.1:6080".into()]);
+        }
+        options
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -221,6 +259,19 @@ fn ssh_startup_failure(output: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod terminal_startup_tests {
     use super::{ssh_startup_failure, terminal_startup_command, SshTerminalStartup};
+
+    #[test]
+    fn login_uses_official_cli_and_only_loopback_forward() {
+        use super::ClaudeLoginMode;
+        let local = ClaudeLoginMode::LocalBrowser;
+        assert!(local.command().contains("claude auth login"));
+        assert!(!local.ssh_options().iter().any(|a| a == "-L"));
+        let remote = ClaudeLoginMode::RemoteBrowser;
+        assert!(remote.command().contains("oauth_browser.py session"));
+        assert!(remote.ssh_options().windows(2).any(|a| a == ["-L", "127.0.0.1:6080:127.0.0.1:6080"]));
+        assert!(remote.ssh_options().iter().any(|a| a == "ExitOnForwardFailure=yes"));
+    }
+
 
     #[test]
     fn tmux_resume_requires_an_exact_target_and_never_creates() {
@@ -743,8 +794,7 @@ fn validate_identity(conn: &SshConnection) -> Result<(), String> {
 /// 拼 ssh/scp 通用连接选项。`port_flag` 区分 ssh 的 `-p` 与 scp 的 `-P`。
 /// 密钥认证时追加 `-i <key_path>`（仅当路径非空）。
 ///
-/// 无跳板时（`link.proxy == None`）输出与加跳板机功能之前**逐字节一致**，
-/// 老连接零影响（见本文件底部的 `direct_args_unchanged_by_proxy_support` 用例）。
+/// Unattended calls cannot trust a new host. The interactive terminal can ask.
 pub(super) fn ssh_base_args(link: &SshLink, port_flag: &str) -> Vec<String> {
     let conn = &link.conn;
     let mut v = vec![
@@ -753,12 +803,12 @@ pub(super) fn ssh_base_args(link: &SshLink, port_flag: &str) -> Vec<String> {
         "-o".into(),
         "ServerAliveCountMax=3".into(),
         "-o".into(),
-        "StrictHostKeyChecking=accept-new".into(),
+        "StrictHostKeyChecking=yes".into(),
         port_flag.into(),
         conn.port.to_string(),
     ];
     if let Some(pin) = &link.pin {
-        // OpenSSH uses the first obtained value, so remove accept-new entirely.
+        // OpenSSH uses the first obtained value; replace the ordinary trust policy.
         v.splice(4..6, pin.strict_args());
     }
     if let Some(p) = &link.proxy {
@@ -2047,12 +2097,14 @@ pub async fn ssh_connect(
     let intent = if args.wake { crate::wake::Intent::Connect } else { crate::wake::Intent::Passive };
     let link = resolve_link(state.inner(), &args.connection_id, intent, args.passphrase.as_deref()).await?;
     let conn = link.conn.clone();
-    let startup = args
-        .startup
-        .as_ref()
-        .map(terminal_startup_command)
-        .transpose()?
-        .flatten();
+    let login = args.login_mode;
+    if login.is_some() && args.startup.is_some() {
+        return Err("登录会话不能同时启动其他终端命令".into());
+    }
+    let startup = match login {
+        Some(mode) => Some(mode.command()),
+        None => args.startup.as_ref().map(terminal_startup_command).transpose()?.flatten(),
+    };
 
     // 3) 解析 ssh 路径（理论上前端已用 ssh_check 拦过，这里再守一层）。
     let ssh_path = find_ssh().ok_or_else(|| {
@@ -2080,8 +2132,16 @@ pub async fn ssh_connect(
         .map_err(|e| format!("打开 PTY 失败：{e}"))?;
 
     let mut cmd = CommandBuilder::new(&ssh_path);
-    for a in ssh_base_args(&link, "-p") {
+    let mut ssh_args = ssh_base_args(&link, "-p");
+    if link.pin.is_none() {
+        // Only the interactive terminal may confirm a new ordinary SSH host.
+        ssh_args[5] = "StrictHostKeyChecking=ask".into();
+    }
+    for a in ssh_args {
         cmd.arg(a);
+    }
+    if let Some(mode) = login {
+        for a in mode.ssh_options() { cmd.arg(a); }
     }
     if startup.is_some() {
         cmd.arg("-tt");
@@ -2118,7 +2178,7 @@ pub async fn ssh_connect(
     // 正常稳定会话绝不会在此窗口内 EOF；阈值留足首次 TCP/DNS 握手余量。
     let spawn_time = Instant::now();
     let startup_error = Arc::new(std::sync::OnceLock::new());
-    let startup_ready = Arc::new(std::sync::atomic::AtomicBool::new(startup.is_none()));
+    let startup_ready = Arc::new(std::sync::atomic::AtomicBool::new(startup.is_none() || login.is_some()));
     let output = Arc::new(crate::ssh_output::OutputFlow::default());
     state.ssh_sessions.insert(
         session_id.clone(),
@@ -2337,6 +2397,21 @@ pub async fn ssh_connect(
         args.rows,
         args.cols
     );
+
+    if login.is_some() {
+        // Never preheat other channels or leave a forwarding process behind.
+        let login_state = state.inner().clone();
+        let login_app = app.clone();
+        let id = session_id.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            if login_state.ssh_sessions.contains_key(&id) {
+                login_state.disconnect_ssh_session(&id);
+                let _ = login_app.emit("ssh_closed", SshClosed { session_id: id });
+            }
+        });
+        return Ok(session_id);
+    }
 
     // 预热文件通道：登录成功后立刻把常驻 helper 会话建起来。
     //
@@ -3524,7 +3599,7 @@ mod tests {
                 "-o",
                 "ServerAliveCountMax=3",
                 "-o",
-                "StrictHostKeyChecking=accept-new",
+                "StrictHostKeyChecking=yes",
                 "-p",
                 "22",
             ]

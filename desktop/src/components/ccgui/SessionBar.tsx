@@ -6,13 +6,14 @@ import type { TranscriptNavigation } from "../../hooks/useMessageWindow";
 import { Icon } from "../ui/icon";
 import { CwdChip } from "./CwdChip";
 import { SessionActions } from "./SessionActions";
+import { CcLoginControl } from "./CcLoginControl";
 
 export type SessionBarProps = {
   session: CcSession;
   messages: CcMessage[];
   resolved: Record<string, { decision: "allow" | "deny"; auto?: boolean }>;
   title: string;
-  targets: { id: string; label: string }[];
+  targets: { id: string; label: string; wake?: boolean }[];
   targetId: string;
   onTargetChange: (id: string) => void;
   mode: CcPermissionMode;
@@ -32,11 +33,12 @@ export type SessionBarProps = {
   sidebarExpanded?: boolean;
   compact?: boolean;
   connectionStatus?: string;
+  paneActive?: boolean;
 };
 
 function SessionBarImpl({ session, messages, resolved, title, targets, targetId, onTargetChange,
   onCwdChange, isRemote, onSwitchTerminal, onNewSession, newSessionHint, onOpenHistory, onOpenStored, bridgeSessionId,
-  navigation, onFind, onToggleSidebar, sidebarExpanded, compact, connectionStatus }: SessionBarProps) {
+  navigation, onFind, onToggleSidebar, sidebarExpanded, compact, connectionStatus, paneActive }: SessionBarProps) {
   return <header data-cc-rule className="cc-conversation-head">
     {onToggleSidebar && <button type="button" className="cc-chat-icon cc-sidebar-toggle" data-cc-sidebar-toggle aria-label={sidebarExpanded ? "收起会话列表" : "展开会话列表"} aria-expanded={sidebarExpanded} onClick={onToggleSidebar}><Icon name="panelLeft" size={17} /></button>}
     <div className="cc-conversation-heading">
@@ -53,6 +55,7 @@ function SessionBarImpl({ session, messages, resolved, title, targets, targetId,
       </div>
     </div>
     <div className="cc-conversation-actions">
+      {paneActive && targetId && targets.some(t => t.id === targetId) && <CcLoginControl key={targetId} connectionId={targetId} wake={targets.some(t => t.id === targetId && t.wake)} disabled={session.running}/> }
       <button type="button" className="cc-chat-icon" aria-label="搜索当前对话" title="搜索当前对话 · Ctrl+F" onClick={onFind}><Icon name="search" size={17} /></button>
       <SessionActions session={session} messages={messages} resolved={resolved} title={title} modelLabel={session.activeModel || "尚未启动"} newSessionHint={newSessionHint} onOpenHistory={onOpenHistory} onOpenStored={onOpenStored} bridgeSessionId={bridgeSessionId} isRemote={isRemote} compact={compact} navigation={navigation} onNewSession={onNewSession} onSwitchTerminal={onSwitchTerminal} />
     </div>
