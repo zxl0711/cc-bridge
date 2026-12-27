@@ -270,7 +270,9 @@ jobs:
   # publish 的 `needs` 卡住。
   check-macos:
     name: Rust check + test (macOS)
-    runs-on: macos-latest
+    # Explicit standard runner: macos-latest repeatedly cancelled before startup
+    # on this fork; macos-15 also passes server CI.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -306,6 +308,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'feat/native-wake-v1' && github.event.pull_request.head.repo.full_name == github.repository)
         working-directory: desktop
         run: |
+          test "$(uname -m)" = "arm64"
           npm ci
           npm install @tauri-apps/cli-darwin-arm64 --no-save
           npm run prebuild
@@ -313,6 +316,8 @@ jobs:
           APP="src-tauri/target/release/bundle/macos/CC Bridge Preview.app"
           codesign --verify --deep --strict "$APP"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = "com.zxl0711.ccbridge.preview"
+          EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")"
+          test "$(lipo -archs "$APP/Contents/MacOS/$EXECUTABLE")" = "arm64"
           ditto -c -k --sequesterRsrc --keepParent "$APP" cc-bridge-mac-acceptance.zip
           shasum -a 256 cc-bridge-mac-acceptance.zip > cc-bridge-mac-acceptance.zip.sha256
       - uses: actions/upload-artifact@v5
