@@ -209,6 +209,15 @@ fn validate_response(status: u16, response: Response, pin: &PublicKey, stamp: u6
     Ok(response)
 }
 
+impl WakeConfig {
+    pub(crate) fn validated_pin(&self) -> Result<(String, PublicKey), String> {
+        if !valid_id(&self.workspace_id) {
+            return Err("Wake 工作空间 ID 无效".into());
+        }
+        Ok((origin(&self.wake_base_url)?, pinned_key(&self.host_key)?))
+    }
+}
+
 pub struct WakeClient {
     config: WakeConfig,
     origin: String,
@@ -218,11 +227,7 @@ pub struct WakeClient {
 
 impl WakeClient {
     pub fn new(config: WakeConfig) -> Result<Self, String> {
-        if !valid_id(&config.workspace_id) {
-            return Err("Wake 工作空间 ID 无效".into());
-        }
-        let origin = origin(&config.wake_base_url)?;
-        let pin = pinned_key(&config.host_key)?;
+        let (origin, pin) = config.validated_pin()?;
         let http = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
