@@ -1143,6 +1143,26 @@ pub async fn dispatch_tool(
     // 查找带前缀容错（见 resolve_tool_name），只读/写判断与分发都用解析后的真名。
     let tools = crate::mcp::tools::registry::all_tools();
     let spec = resolve_tool_name(name, tools).ok_or_else(|| format!("Unknown tool: {name}"))?;
+    // Wake workspaces use the same local MCP listener/token. When one is
+    // configured, apply the strict policy to the entire listener, including
+    // direct, SSE and nested batch dispatch. Unknown/new capabilities fail closed.
+    {
+        let cfg = state.config.read().await;
+        if cfg.ssh_connections.iter().any(|c| c.wake.is_some()) {
+            if cfg.host != "127.0.0.1" || !cfg.whitelist_enabled {
+                return Err("Wake workspaces require loopback MCP and an enabled directory whitelist".into());
+            }
+            if !matches!(spec.name,
+                "list_allowed_roots" | "list_directory" | "read_files" | "write_files" |
+                "edit_files" | "create_directory" | "remove_directory" | "delete_files" |
+                "move_files" | "copy_files" | "search_files" | "notebook_edit" |
+                "analyze_file" | "view_image" | "batch" | "change_sets"
+            ) {
+                return Err(format!("Tool {} is unavailable for managed Wake workspaces", spec.name));
+            }
+        }
+    }
+
     // 只读模式：拒绝一切写操作（默认关闭）。读取/列目录/搜索/分析不受影响。
     // 写工具集合由 registry 单一来源驱动（下方一次性缓存），不再硬编码常量，
     // 避免日后新增写工具只改 registry 漏改此处导致只读模式失效。

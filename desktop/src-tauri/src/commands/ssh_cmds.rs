@@ -2500,6 +2500,12 @@ pub(super) async fn resolve_link(
         return SshLink::new(saved, jump);
     };
     validate_wake_connection(&saved)?;
+    {
+        let cfg = state.config.read().await;
+        if cfg.host != "127.0.0.1" || !cfg.whitelist_enabled {
+            return Err("Wake 工作空间要求 MCP 仅监听 127.0.0.1 并启用目录白名单，请先修改安全设置".into());
+        }
+    }
     validate_identity(&saved)?;
     let client = WakeClient::new(config.clone())?;
     let pin = crate::wake_ssh::SshPin::prepare(&state.data_dir, &config)?;

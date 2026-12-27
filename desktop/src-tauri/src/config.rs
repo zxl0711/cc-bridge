@@ -439,7 +439,7 @@ impl Default for BridgeConfig {
             // 默认关：关闭时 tools/list 与 instructions 和加变更日志前完全一致。
             journal_enabled: false,
             journal_retention_days: 30,
-            host: "0.0.0.0".into(),
+            host: "127.0.0.1".into(),
             port: 7823,
             whitelist_enabled: true,
             readonly_mode: false,
@@ -464,7 +464,7 @@ impl Default for BridgeConfig {
             browser_enabled: false,
             browser_kind: "edge".into(),
             browser_allowed_sites: vec![],
-            browser_allow_all_sites: true,
+            browser_allow_all_sites: false,
             browser_blocked_sites: vec![],
             desktop_enabled: false,
             desktop_control: false,
@@ -576,7 +576,7 @@ pub fn load_config(conn: &Connection) -> Result<BridgeConfig, String> {
             "journal_retention_days" => {
                 config.journal_retention_days = parse_or_warn(key, value, 30u32)
             }
-            "host" => config.host = parse_or_warn(key, value, "0.0.0.0".into()),
+            "host" => config.host = parse_or_warn(key, value, "127.0.0.1".into()),
             "port" => config.port = parse_or_warn(key, value, 7823u16),
             "whitelist_enabled" => config.whitelist_enabled = parse_or_warn(key, value, true),
             "readonly_mode" => config.readonly_mode = parse_or_warn(key, value, false),
@@ -621,7 +621,7 @@ pub fn load_config(conn: &Connection) -> Result<BridgeConfig, String> {
                 config.browser_allowed_sites = parse_or_warn(key, value, vec![])
             }
             "browser_allow_all_sites" => {
-                config.browser_allow_all_sites = parse_or_warn(key, value, true)
+                config.browser_allow_all_sites = parse_or_warn(key, value, false)
             }
             "browser_blocked_sites" => {
                 config.browser_blocked_sites = parse_or_warn(key, value, vec![])
