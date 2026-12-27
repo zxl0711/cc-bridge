@@ -104,13 +104,19 @@ pub(super) async fn run(args: RunCommandArgs, state: &Arc<AppState>) -> Result<V
     if cfg.host != "127.0.0.1" || !cfg.whitelist_enabled || !cfg.shell_enabled ||
         cfg.readonly_mode || !cfg.exclude_patterns.is_empty() || cfg.allowed_roots != roots ||
         cfg.command_allowlist_enabled.then(|| cfg.command_allowlist.clone()) != allowlist ||
-        !cfg.ssh_connections.iter().any(|c| c.wake.is_some()) ||
+        !state.requires_remote_mcp_policy(&cfg) ||
         security::path::resolve_safe_path(cwd, &roots, &[], true)? != resolved ||
         !security::path::canonicalize_roots(&roots).contains(&root) {
         return Err("Project permissions changed; request approval again".into());
     }
     security::path::validate_managed_roots(&cfg.allowed_roots, &state.data_dir,
         cfg.ssh_connections.iter().map(|c| c.key_path.clone()))?;
+    let operations = state.remote_mcp_operations.clone().try_write_owned()
+        .map_err(|_| "Another command or file operation is active; try again")?;
+    state.evict_finished_commands(false).await;
+    if state.running_commands.len() >= MAX_CONCURRENT_BACKGROUND {
+        state.evict_finished_commands(true).await;
+    }
     if state.running_commands.len() >= MAX_CONCURRENT_BACKGROUND {
         return Err("Too many local commands; wait or stop an existing command".into());
     }
@@ -137,7 +143,7 @@ pub(super) async fn run(args: RunCommandArgs, state: &Arc<AppState>) -> Result<V
         started_at, args.command, resolved.to_string_lossy().into_owned(), args.description,
         state, cfg.notify_command_complete,
         Some(started_at + Duration::from_millis(args.timeout_ms.clamp(1, 900_000))),
-        None, Some(Box::new(temp)));
+        None, Some(Box::new((temp, operations))));
     Ok(text_result(&json!({"handle": handle, "pid": pid, "running": true})))
 }
 

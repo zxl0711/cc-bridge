@@ -7,7 +7,7 @@ on:
     # 为什么要加 main（2026-09-02）：之前只有 `pull_request` 会触发，而发版流程里
     # `git push origin main` 是**直推**的（不走 PR）——于是真正入主线的那一次推送
     # 反而没有任何 CI。下面各 job 的 `if:` 已经按“非 tag”分流，无需再改。
-    branches: [main, feat/native-wake-v1]
+    branches: [main]
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -281,6 +281,9 @@ jobs:
           workspaces: desktop/src-tauri
       - name: clippy (与 Windows 侧同等严格)
         run: cargo clippy --all-targets --no-default-features -- -D warnings
+        working-directory: desktop/src-tauri
+      - name: Check desktop features (including local command approval)
+        run: cargo check --locked
         working-directory: desktop/src-tauri
       # 真实跑测试，而不只是编译。cc-bridge 的核心是 MCP HTTP 服务与命令执行，
       # 这两块**不依赖 GUI**，完全能在 CI 的 mac 上验证：sh -c 真实执行、

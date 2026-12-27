@@ -172,7 +172,7 @@ pub async fn handle(args: RunCommandArgs, state: &Arc<AppState>) -> Result<Value
                 .to_string(),
         );
     }
-    if config.ssh_connections.iter().any(|c| c.wake.is_some()) {
+    if state.requires_remote_mcp_policy(&config) {
         drop(config);
         return managed::run(args, state).await;
     }

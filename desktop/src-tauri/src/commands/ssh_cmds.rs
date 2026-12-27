@@ -2014,6 +2014,7 @@ pub async fn ssh_delete_connection(
             refs.join("、")
         ));
     }
+    state.requires_remote_mcp_policy(&config);
     let before = config.ssh_connections.len();
     config.ssh_connections.retain(|c| c.id != id);
     if config.ssh_connections.len() == before {
@@ -2571,6 +2572,10 @@ pub(super) async fn resolve_link(
 ) -> Result<SshLink, String> {
     use crate::wake::{Credential, Intent, Resolution, WakeClient};
     let (saved, jump) = load_link_parts(state, id).await?;
+    {
+        let cfg = state.config.read().await;
+        state.requires_remote_mcp_policy(&cfg);
+    }
     let Some(config) = saved.wake.clone() else {
         return SshLink::new(saved, jump);
     };
