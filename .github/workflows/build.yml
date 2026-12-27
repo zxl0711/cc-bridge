@@ -329,6 +329,65 @@ jobs:
             desktop/cc-bridge-mac-acceptance.zip.sha256
           retention-days: 7
 
+  # Portable Windows build for acceptance only. No installer on purpose: the NSIS
+  # hooks open 7823 on every firewall profile and replace upstream's rule.
+  # Needs no tag, release or signing secret.
+  acceptance-windows:
+    name: Windows acceptance build (portable x64)
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'feat/native-wake-v1' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.100.0
+      # See the env note at the top: sccache exceeds the Windows command-line limit.
+      - name: Disable sccache
+        shell: bash
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+      - name: Build isolated Windows acceptance app
+        working-directory: desktop
+        shell: bash
+        run: |
+          npm ci
+          npm install @tauri-apps/cli-win32-x64-msvc --no-save
+          npm run prebuild
+          npx tauri build --ci --no-bundle --config src-tauri/tauri.acceptance.conf.json
+      - name: Verify and package
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'src-tauri/target/release/cc-bridge-desktop.exe'
+          $product = (Get-Item $exe).VersionInfo.ProductName
+          if ($product -ne 'CC Bridge Preview') { throw "Unexpected product name: $product" }
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 4)
+          if ($machine -ne 0x8664) { throw "Not an x64 executable: $machine" }
+          $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+          if (-not $text.Contains('com.zxl0711.ccbridge.preview')) { throw 'Preview identifier missing' }
+          $dir = 'CC Bridge Preview'
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item $exe "$dir/CC Bridge Preview.exe"
+          $zip = 'cc-bridge-windows-acceptance.zip'
+          Compress-Archive -Path $dir -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD/$zip.sha256", "$hash  $zip`n")
+      - uses: actions/upload-artifact@v5
+        with:
+          name: cc-bridge-windows-acceptance-${{ github.sha }}
+          path: |
+            desktop/cc-bridge-windows-acceptance.zip
+            desktop/cc-bridge-windows-acceptance.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
   # ── release 编译预热（只在 main push）──────────────────────────────────────
   # 为什么必须在 main 上预热：GitHub Actions 缓存的作用域是「当前 ref + 默认分支」，
   # 且**不同 tag 之间互不可见**（官方文档原文：cannot restore caches created for

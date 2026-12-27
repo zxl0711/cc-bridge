@@ -1,4 +1,4 @@
-# Mac acceptance build (development only)
+# Native acceptance builds (development only)
 
 The preview is separate from upstream CC Bridge and its data directory.
 Do not create a release tag, provision an instance, or configure release
@@ -39,7 +39,7 @@ local MCP port is still shared by default. The preview identifier is
 `com.zxl0711.ccbridge.preview`; it does not use the upstream application's
 data directory or update channel. Use a temporary project without secrets.
 Follow the [server acceptance checklist](https://github.com/zxl0711/cc-bridge-server/blob/main/docs/Acceptance.md)
-starting with an existing ordinary SSH host. Select **Key** authentication in a new SSH connection to generate a
+starting with an existing ordinary SSH host. In this branch, select **Key** authentication in a new SSH connection to generate a
 local device key, or choose an existing private key. Send only the generated
 public key to the server administrator; Wake is not required. The public key
 can also be found next to the private key as `id_ed25519.pub`.
@@ -81,3 +81,25 @@ This fixture does not test Wake, real Claude OAuth, idle shutdown, Windows
 Junctions, or recovery. Follow the full server acceptance checklist for
 those tests. Record failures without publishing credentials or workspace
 configuration. Remove only the disposable fixture when finished.
+
+## Native Windows (after Mac end-to-end acceptance)
+
+The workflow also builds a portable x64 Preview executable for acceptance,
+without NSIS or a firewall rule change. The artifact is
+`cc-bridge-windows-acceptance-<workflow SHA>`. Check its matching SHA-256
+checksum, verify the workflow head and CI status, and use a disposable Windows
+test account or the isolated Preview data directory. Do not install the
+upstream NSIS package for this test, grant inbound firewall access, or use WSL2.
+
+```powershell
+Get-FileHash .\cc-bridge-windows-acceptance.zip -Algorithm SHA256
+Expand-Archive .\cc-bridge-windows-acceptance.zip -DestinationPath .\preview
+```
+
+After validating the archive, start the extracted `CC Bridge Preview.exe`
+and verify product name/isolated data and loopback MCP. Repeat the ordinary SSH
+and MCP file checks before any Wake checks. Test denial of directory traversal,
+symbolic links and Windows directory junctions using only disposable fixtures.
+Managed local shell on Windows must currently refuse execution; do not claim
+Windows command sandbox support or enable unrestricted shell as a workaround.
+Portable build CI does not constitute native Windows runtime acceptance.
