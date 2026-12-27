@@ -1,16 +1,18 @@
 import { SuggestionInput } from "../ui/select";
-import { useEffect, useId, useRef } from "react";
+import { lazy, Suspense, useEffect, useId, useRef } from "react";
 import { Modal } from "../ui/Modal";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Icon } from "../ui/icon";
-import { SshWakeFields } from "./SshWakeFields";
 import { SshAuthFields, Field } from "./SshAuthFields";
 import { SshJumpField, SshConnectionRoute } from "./SshConnectionAdvanced";
 import { useSshConnectionForm } from "./useSshConnectionForm";
 import type { SshConnection } from "../../lib/types";
 import type { SshOneTimeCredentials } from "../../lib/sshConnectionForm";
 import "./ssh-connection.css";
+
+// Wake is optional; keep the import UI out of the startup bundle.
+const SshWakeFields = lazy(() => import("./SshWakeFields").then(m => ({ default: m.SshWakeFields })));
 
 interface Props {
   open: boolean;
@@ -67,7 +69,7 @@ export function SshConnectionDialog(props: Props) {
             {props.groups && <Field label="分组" htmlFor={`${id}-group`}>
               <SuggestionInput styled id={`${id}-group`} suggestions={props.groups} autoComplete="off" value={form.group ?? ""} placeholder="未分组" onValueChange={group => set("group", group)}/>
             </Field>}
-            <SshWakeFields key={`${initial?.id ?? "new"}-${open}`} form={form} set={set}/>
+            {open && <Suspense fallback={null}><SshWakeFields key={`${initial?.id ?? "new"}-${open}`} form={form} set={set}/></Suspense>}
             <SshJumpField form={form} connections={connections} onChange={v => set("proxyJumpId", v)}/>
           </section>
           <section className="ssh-connection-column" aria-label="身份验证">

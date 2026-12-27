@@ -9,7 +9,9 @@ signing secrets for this test.
 In the fork's Actions tab, enable workflows if required, select **Build**,
 choose the `feat/native-wake-v1` branch and run it manually. The existing
 frontend, Rust/macOS and Rust/Windows checks run as usual; the macOS check
-also builds and uploads the preview app. The artifact name includes the
+also builds and uploads the preview app. The fork's own development PR also
+produces the same artifact after the macOS tests pass, so normal fixes do not
+require another manual dispatch. The artifact name includes the
 exact workflow commit, and the ZIP comes with a SHA-256 checksum. This
 artifact is an ad-hoc signed Apple Silicon test build, not a notarized
 public release.

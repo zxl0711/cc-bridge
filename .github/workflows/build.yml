@@ -294,16 +294,16 @@ jobs:
         run: cargo test --no-default-features
         working-directory: desktop/src-tauri
 
-      # A manually dispatched build produces a separate, unsigned-for-updater
+      # Manual dispatch or the fork's own development PR produces a separate, unsigned-for-updater
       # app for Mac acceptance only; no tag, release or signing secret required.
       - uses: actions/setup-node@v5
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'feat/native-wake-v1' && github.event.pull_request.head.repo.full_name == github.repository)
         with:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
       - name: Build isolated Mac acceptance app
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'feat/native-wake-v1' && github.event.pull_request.head.repo.full_name == github.repository)
         working-directory: desktop
         run: |
           npm ci
@@ -316,7 +316,7 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "$APP" cc-bridge-mac-acceptance.zip
           shasum -a 256 cc-bridge-mac-acceptance.zip > cc-bridge-mac-acceptance.zip.sha256
       - uses: actions/upload-artifact@v5
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'feat/native-wake-v1' && github.event.pull_request.head.repo.full_name == github.repository)
         with:
           name: cc-bridge-mac-acceptance-${{ github.sha }}
           path: |
