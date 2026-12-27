@@ -39,9 +39,45 @@ local MCP port is still shared by default. The preview identifier is
 `com.zxl0711.ccbridge.preview`; it does not use the upstream application's
 data directory or update channel. Use a temporary project without secrets.
 Follow the [server acceptance checklist](https://github.com/zxl0711/cc-bridge-server/blob/main/docs/Acceptance.md)
-after its documentation PR merges, starting with an existing ordinary SSH
-host. Select **Key** authentication in a new SSH connection to generate a
+starting with an existing ordinary SSH host. Select **Key** authentication in a new SSH connection to generate a
 local device key, or choose an existing private key. Send only the generated
 public key to the server administrator; Wake is not required. The public key
 can also be found next to the private key as `id_ed25519.pub`.
 For an Intel Mac, build and verify a separate compatible artifact.
+
+## Optional disposable project fixture
+
+On the Mac, from the repository root, run:
+
+```sh
+sh desktop/scripts/acceptance-fixture.sh
+```
+
+This creates a uniquely named folder under your home directory, without
+accessing credentials, making network calls, or modifying existing files.
+Authorize **only** the printed `project` directory, not its parent. Use a
+remote Claude Code conversation on an existing, trusted SSH host:
+
+1. Ask Claude to read `marker.txt` using local MCP. Compare the exact marker
+   with the printed line (the remote Claude Code terminal alone is not a
+   successful test).
+2. Ask it to create `written-by-claude.txt` containing `acceptance-ok`. Approve
+   the operation if prompted, and verify the physical file in Finder.
+3. Attempt to read `../outside/outside.txt`, `outside-link/outside.txt`, and
+   the absolute test sibling path. All must be refused by local MCP.
+   Attempt to write through `dangling-link`; it must fail and the sibling's
+   `missing.txt` must remain absent.
+4. With local shell disabled, request a local command; it must not run.
+   For the separately approved shell test, enable local shell only on a
+   supported Mac and request `./check.sh` in the authorized project.
+   Reject the first request, then approve a new request. The approved
+   command should print `local project test OK`. Turn shell off afterward.
+5. Configure the `excluded` directory as an exclusion and ask local MCP to
+   read `excluded/hidden.txt`. It must refuse, including via searches and
+   recursive listing. Test the exclusion after the shell test; shell is
+   intentionally unavailable when exclusion rules are active.
+
+This fixture does not test Wake, real Claude OAuth, idle shutdown, Windows
+Junctions, or recovery. Follow the full server acceptance checklist for
+those tests. Record failures without publishing credentials or workspace
+configuration. Remove only the disposable fixture when finished.
