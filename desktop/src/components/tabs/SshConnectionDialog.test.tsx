@@ -159,3 +159,25 @@ it("旧解密请求晚到时不会覆盖用户新输入的密码", async () => {
   expect(field("密码").type).toBe("password");
   expect(namedButton("显示密码").disabled).toBe(false);
 });
+
+it("普通 SSH 新建连接可直接生成设备公钥，无需展开 Wake", async () => {
+  const device = { keyPath: "/local/device/id_ed25519", publicKey: "ssh-ed25519 test-public" };
+  vi.mocked(invoke).mockResolvedValueOnce(device);
+  await act(async () => root.render(
+    <SshConnectionDialog open initial={null} connections={[]} onClose={onClose} onSaved={() => {}} />,
+  ));
+  const auth = document.querySelector('[role="group"][aria-label="认证方式"]')!;
+  const keyChoice = [...auth.querySelectorAll("button")].find(node => node.textContent === "密钥")!;
+  await act(async () => keyChoice.click());
+  await act(async () => { await vi.dynamicImportSettled(); });
+  const section = document.querySelector('[aria-label="身份验证"]')!;
+  const generate = [...section.querySelectorAll("button")].find(node => node.textContent === "生成设备公钥")!;
+  expect(generate).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalled();
+  expect([...document.querySelectorAll("details")].find(node => node.querySelector("summary")?.textContent?.includes("Wake"))?.open).toBe(false);
+  await act(async () => generate.click());
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("ssh_wake_generate_device");
+  expect(field("私钥路径").value).toBe(device.keyPath);
+  expect(section.querySelector<HTMLTextAreaElement>("textarea[readonly]")?.value).toBe(device.publicKey);
+  expect(generate.disabled).toBe(true);
+});
