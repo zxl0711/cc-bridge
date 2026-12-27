@@ -1,9 +1,11 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { Icon } from "../ui/icon";
 import { toast } from "../ui/toast";
 import type { SshConnection } from "../../lib/types";
+
+const SshDeviceKey = lazy(() => import("./SshDeviceKey"));
 
 interface Props {
   form: SshConnection;
@@ -146,6 +148,15 @@ export function SshAuthFields({
             }}><Icon name="folder" size={15}/>选择文件</button>
             </div>
           </Field>
+          {!initial && <Suspense fallback={null}><SshDeviceKey
+            keyPath={form.keyPath} passphrase={passphrase}
+            onGenerated={path => {
+              set("keyPath", path);
+              set("rememberPassphrase", false);
+              set("encryptedPassphrase", "");
+              setPassphrase("");
+            }}
+          /></Suspense>}
           <Field label="密钥密码短语" htmlFor={`${fieldId}-passphrase`}>
             <div className="relative">
               <Input

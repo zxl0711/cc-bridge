@@ -40,4 +40,8 @@ local MCP port is still shared by default. The preview identifier is
 data directory or update channel. Use a temporary project without secrets.
 Follow the [server acceptance checklist](https://github.com/zxl0711/cc-bridge-server/blob/main/docs/Acceptance.md)
 after its documentation PR merges, starting with an existing ordinary SSH
-host. For an Intel Mac, build and verify a separate compatible artifact.
+host. Select **Key** authentication in a new SSH connection to generate a
+local device key, or choose an existing private key. Send only the generated
+public key to the server administrator; Wake is not required. The public key
+can also be found next to the private key as `id_ed25519.pub`.
+For an Intel Mac, build and verify a separate compatible artifact.
