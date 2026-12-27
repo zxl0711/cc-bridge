@@ -68,6 +68,9 @@ pub struct SshConnection {
     pub proxy_jump_id: String,
     /// 端口转发规则（`ssh -L / -R / -D`），由独立的 ssh 进程承载，与终端会话互不影响。
     pub forwards: Vec<ForwardRule>,
+    /// Optional provider-independent Wake v1 public metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<crate::wake::WakeConfig>,
     /// 什么时候自动开启这条连接的端口转发（见 `ForwardAuto`）。
     #[serde(rename = "forwardAuto")]
     pub forward_auto: ForwardAuto,
@@ -142,6 +145,7 @@ impl Default for SshConnection {
             encrypted_passphrase: String::new(),
             proxy_jump_id: String::new(),
             forwards: Vec::new(),
+            wake: None,
             forward_auto: ForwardAuto::Ask,
         }
     }

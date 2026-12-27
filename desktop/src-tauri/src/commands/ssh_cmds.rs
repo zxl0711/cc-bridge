@@ -128,6 +128,9 @@ pub struct SshConnectArgs {
     pub password: Option<String>,
     pub passphrase: Option<String>,
     pub startup: Option<SshTerminalStartup>,
+    /// Only explicit user actions may request a Wake POST.
+    #[serde(default)]
+    pub wake: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -581,12 +584,14 @@ pub(super) struct SshLink {
     /// `pub(super)`：`ssh_russh_cmds` 要据此判断「这条连接带跳板，内置协议栈
     /// 第一版不支持，明确失败并回退」——不能静默按直连连（那会连到跳板机）。
     pub(super) proxy: Option<String>,
+    pub(super) pin: Option<crate::wake_ssh::SshPin>,
 }
 
 fn same_login(a: &SshConnection, b: &SshConnection) -> bool {
     a.id == b.id
         && a.host == b.host
         && a.port == b.port
+        && a.wake == b.wake
         && a.username == b.username
         && a.auth_type == b.auth_type
         && a.key_path == b.key_path
@@ -637,6 +642,9 @@ impl SshLink {
         // 身份校验放这里才叫「堵住」；保存路径另有一次同样的校验，只为把错误
         // 提前到用户点「保存」的那一刻，而不是点「连接」时。
         validate_identity(&conn)?;
+        if conn.wake.is_some() || jump.as_ref().is_some_and(|j| j.wake.is_some()) {
+            return Err("Wake 连接必须先解析并校验 SSH 主机公钥".into());
+        }
         if let Some(j) = &jump {
             validate_identity(j)?;
         }
@@ -649,7 +657,7 @@ impl SshLink {
                 Some(crate::ssh_proxy::proxy_command_value(&ssh, j)?)
             }
         };
-        Ok(Self { conn, jump, proxy })
+        Ok(Self { conn, jump, proxy, pin: None })
     }
 
     /// 直连（无跳板）。仅测试用：生产路径上的连接一律经 `fetch_link` 构造，
@@ -660,6 +668,7 @@ impl SshLink {
             conn,
             jump: None,
             proxy: None,
+            pin: None,
         }
     }
 }
@@ -708,6 +717,10 @@ pub(super) fn ssh_base_args(link: &SshLink, port_flag: &str) -> Vec<String> {
         port_flag.into(),
         conn.port.to_string(),
     ];
+    if let Some(pin) = &link.pin {
+        // OpenSSH uses the first obtained value, so remove accept-new entirely.
+        v.splice(4..6, pin.strict_args());
+    }
     if let Some(p) = &link.proxy {
         v.push("-o".into());
         v.push(format!("ProxyCommand={p}"));
@@ -1701,6 +1714,7 @@ async fn save_ssh_connection(state: &AppState, args: SshSaveArgs) -> Result<SshC
     // 目标当选项（详见 `identity_ok`）。保存和连接两处都校验，前者给早反馈、
     // 后者兜住「导入配置 / 手改库」这条绕过 UI 的入口。
     validate_identity(&conn)?;
+    validate_wake_connection(&conn)?;
     for r in conn.forwards.iter_mut().filter(|r| r.id.is_empty()) {
         r.id = uuid::Uuid::new_v4().to_string();
     }
@@ -1717,6 +1731,9 @@ async fn save_ssh_connection(state: &AppState, args: SshSaveArgs) -> Result<SshC
             .find(|c| c.id == conn.proxy_jump_id)
             .ok_or_else(|| "选中的跳板机连接不存在，请重新选择".to_string())?;
         // 只支持一跳：规则一句话说得清，也就不必做 A→B→A 的环检测。
+        if jump.wake.is_some() {
+            return Err("Wake 连接暂不支持作为跳板机".into());
+        }
         if !jump.proxy_jump_id.is_empty() {
             return Err(format!(
                 "跳板机「{}」自身也配了跳板机，目前只支持一跳",
@@ -1987,7 +2004,8 @@ pub async fn ssh_connect(
     }
 
     // 2) 取连接配置 + 解析跳板机。
-    let link = fetch_link(&state, &args.connection_id).await?;
+    let intent = if args.wake { crate::wake::Intent::Connect } else { crate::wake::Intent::Passive };
+    let link = resolve_link(state.inner(), &args.connection_id, intent, args.passphrase.as_deref()).await?;
     let conn = link.conn.clone();
     let startup = args
         .startup
@@ -2425,8 +2443,66 @@ pub(super) async fn fetch_link(
     state: &State<'_, Arc<AppState>>,
     id: &str,
 ) -> Result<SshLink, String> {
-    let (conn, jump) = load_link_parts(state.inner(), id).await?;
-    SshLink::new(conn, jump)
+    resolve_link(state.inner(), id, crate::wake::Intent::Passive, None).await
+}
+
+/// Resolve only public connection metadata. Never write the dynamic address
+/// into the saved connection; all consumers must use the same pinned link.
+pub(super) async fn resolve_link(
+    state: &Arc<AppState>,
+    id: &str,
+    intent: crate::wake::Intent,
+    passphrase: Option<&str>,
+) -> Result<SshLink, String> {
+    use crate::wake::{Credential, Intent, Resolution, WakeClient};
+    let (saved, jump) = load_link_parts(state, id).await?;
+    let Some(config) = saved.wake.clone() else {
+        return SshLink::new(saved, jump);
+    };
+    validate_wake_connection(&saved)?;
+    validate_identity(&saved)?;
+    let client = WakeClient::new(config.clone())?;
+    let pin = crate::wake_ssh::SshPin::prepare(&state.data_dir, &config)?;
+    let secret = match passphrase {
+        Some(value) => Some(value.to_owned()),
+        None if saved.remember_passphrase && !saved.encrypted_passphrase.is_empty() =>
+            Some(decrypt_saved_credential(&saved.encrypted_passphrase, &state.data_dir)?),
+        None => None,
+    };
+    let path = PathBuf::from(&saved.key_path);
+    let key = tokio::task::spawn_blocking(move || russh::keys::load_secret_key(&path, secret.as_deref()))
+        .await.map_err(|_| "无法读取本机设备密钥")?
+        .map_err(|_| "无法解锁本机设备密钥，请检查私钥及密码短语")?;
+    let credential = Credential::SshKey(&key);
+    let result = if intent == Intent::Connect {
+        client.resolve(&credential, Intent::Connect).await?
+    } else {
+        client.status(&credential).await?
+    };
+    let Resolution::Ready(endpoint) = result else {
+        return Err(format!("Wake 工作空间尚未就绪：{result:?}，请主动连接"));
+    };
+    let (current, _) = load_link_parts(state, id).await?;
+    if !same_login(&saved, &current) {
+        return Err("连接配置已修改，请重新连接".into());
+    }
+    let mut conn = saved;
+    conn.host = endpoint.host;
+    conn.port = endpoint.port;
+    Ok(SshLink { conn, jump: None, proxy: None, pin: Some(pin) })
+}
+
+fn validate_wake_connection(conn: &SshConnection) -> Result<(), String> {
+    if let Some(config) = &conn.wake {
+        config.validated_pin()?;
+        if config.wake_auth != crate::wake::AuthKind::SshSig
+            || conn.auth_type != "key" || conn.key_path.is_empty()
+            || conn.username.is_empty() || !conn.proxy_jump_id.is_empty()
+        {
+            return Err("Wake 连接需要本机设备私钥、用户名和直接 SSH，暂不支持跳板机或 bearer".into());
+        }
+    }
+    Ok(())
 }
 
 /// 取连接配置 + 它的跳板机。**与 `fetch_link` 同源**，只是不吃 `State` ——
@@ -2466,8 +2542,7 @@ pub(crate) async fn ssh_link_args(
     state: &Arc<AppState>,
     id: &str,
 ) -> Result<(Vec<String>, String), String> {
-    let (conn, jump) = load_link_parts(state, id).await?;
-    let link = SshLink::new(conn, jump)?;
+    let link = resolve_link(state, id, crate::wake::Intent::Passive, None).await?;
     let destination = format!("{}@{}", link.conn.username, link.conn.host);
     Ok((ssh_base_args(&link, "-p"), destination))
 }
@@ -3409,6 +3484,35 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("Proxy")));
     }
 
+    #[test]
+    fn wake_link_cannot_bypass_resolution_or_accept_new() {
+        let config = crate::wake::WakeConfig {
+            workspace_id: "example".into(),
+            wake_base_url: "https://wake.example.org".into(),
+            host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f".into(),
+            wake_auth: crate::wake::AuthKind::SshSig,
+        };
+        let conn = SshConnection {
+            host: "192.0.2.20".into(),
+            username: "runner".into(),
+            key_path: "/local/device".into(),
+            auth_type: "key".into(),
+            wake: Some(config.clone()),
+            ..Default::default()
+        };
+        assert!(SshLink::new(conn.clone(), None).is_err());
+        assert!(validate_wake_connection(&conn).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let pin = crate::wake_ssh::SshPin::prepare(dir.path(), &config).unwrap();
+        let link = SshLink { conn, jump: None, proxy: None, pin: Some(pin) };
+        for flag in ["-p", "-P"] {
+            let args = ssh_base_args(&link, flag);
+            assert!(args.iter().any(|arg| arg == "StrictHostKeyChecking=yes"));
+            assert!(!args.iter().any(|arg| arg.contains("accept-new")));
+            assert!(args.iter().any(|arg| arg.starts_with("HostKeyAlias=cc-bridge-wake-")));
+        }
+    }
+
     /// 配了跳板时，`-o ProxyCommand=` 必须真的出现在参数里。
     /// （它足以发现“忘了把 link 传到某个调用点”这类静默退回直连的缺陷。）
     #[test]
@@ -3429,6 +3533,7 @@ mod tests {
             conn,
             jump: Some(jump.clone()),
             proxy: Some(crate::ssh_proxy::proxy_command_value(Path::new("ssh"), &jump).unwrap()),
+            pin: None,
         };
         // scp 用 `-P`，ssh 用 `-p`；两边都要带上跳板。
         for flag in ["-p", "-P"] {
