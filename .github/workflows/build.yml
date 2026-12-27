@@ -294,6 +294,36 @@ jobs:
         run: cargo test --no-default-features
         working-directory: desktop/src-tauri
 
+      # A manually dispatched build produces a separate, unsigned-for-updater
+      # app for Mac acceptance only; no tag, release or signing secret required.
+      - uses: actions/setup-node@v5
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+      - name: Build isolated Mac acceptance app
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: desktop
+        run: |
+          npm ci
+          npm install @tauri-apps/cli-darwin-arm64 --no-save
+          npm run prebuild
+          npx tauri build --ci --bundles app --config "$(pwd)/src-tauri/tauri.acceptance.conf.json"
+          APP="src-tauri/target/release/bundle/macos/CC Bridge Preview.app"
+          codesign --verify --deep --strict "$APP"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = "com.zxl0711.ccbridge.preview"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" cc-bridge-mac-acceptance.zip
+          shasum -a 256 cc-bridge-mac-acceptance.zip > cc-bridge-mac-acceptance.zip.sha256
+      - uses: actions/upload-artifact@v5
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: cc-bridge-mac-acceptance-${{ github.sha }}
+          path: |
+            desktop/cc-bridge-mac-acceptance.zip
+            desktop/cc-bridge-mac-acceptance.zip.sha256
+          retention-days: 7
+
   # ── release 编译预热（只在 main push）──────────────────────────────────────
   # 为什么必须在 main 上预热：GitHub Actions 缓存的作用域是「当前 ref + 默认分支」，
   # 且**不同 tag 之间互不可见**（官方文档原文：cannot restore caches created for

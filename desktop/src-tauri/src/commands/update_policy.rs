@@ -31,7 +31,7 @@ use tauri::State;
 
 use crate::state::AppState;
 
-use super::update_sources::{GITEE_REPOSITORY, GITHUB_REPOSITORY};
+use super::update_sources::{updates_enabled, GITEE_REPOSITORY, GITHUB_REPOSITORY};
 
 /// 策略文件的远端文件名（与 updater.json 同目录发布）。
 const POLICY_FILE: &str = "update-policy.json";
@@ -381,11 +381,11 @@ pub async fn check_update_policy(
     let current = env!("CARGO_PKG_VERSION").to_string();
 
     // 支持排查用的逃生开关：只影响本次判定，不写任何状态。
-    if std::env::var("CCBRIDGE_SKIP_FORCE_UPDATE")
+    if !updates_enabled(&app) || std::env::var("CCBRIDGE_SKIP_FORCE_UPDATE")
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false)
     {
-        log::warn!("[UpdatePolicy] CCBRIDGE_SKIP_FORCE_UPDATE 已设置，本次跳过强制更新判定");
+        log::warn!("[UpdatePolicy] 当前构建禁用更新或设置了 CCBRIDGE_SKIP_FORCE_UPDATE，本次跳过强制更新判定");
         apply_minimum(&state, None);
         return Ok(ForceUpdateVerdict {
             mandatory: false,

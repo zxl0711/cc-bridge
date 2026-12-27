@@ -7,7 +7,17 @@ use url::Url;
 pub(super) const GITEE_REPOSITORY: &str = "lzul/cc-bridge";
 pub(super) const GITHUB_REPOSITORY: &str = "lzlkyb/cc-bridge";
 
+/// The acceptance build deliberately has no trusted release channel.
+pub(super) fn updates_enabled(app: &tauri::AppHandle) -> bool {
+    app.config().plugins.0.get("updater")
+        .and_then(|config| config["active"].as_bool())
+        .unwrap_or(true)
+}
+
 pub(super) fn updater(app: &tauri::AppHandle, endpoint: Option<Url>) -> Result<Updater, String> {
+    if !updates_enabled(app) {
+        return Err("Updates are disabled for this build".into());
+    }
     let mut builder = app.updater_builder().timeout(Duration::from_secs(6));
     if let Some(endpoint) = endpoint {
         builder = builder
@@ -65,6 +75,9 @@ pub(super) type CheckError = (String, &'static str);
 pub(super) async fn check_sources(
     app: &tauri::AppHandle,
 ) -> Result<(Vec<Update>, bool), CheckError> {
+    if !updates_enabled(app) {
+        return Ok((Vec::new(), true));
+    }
     let (endpoints, custom) = manifest_endpoints(app).map_err(|error| (error, "config"))?;
     let results = join_all(endpoints.into_iter().map(|endpoint| async move {
         let updater = updater(app, Some(endpoint)).map_err(|error| (error, "config"))?;
