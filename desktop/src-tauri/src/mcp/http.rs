@@ -1152,11 +1152,14 @@ pub async fn dispatch_tool(
             if cfg.host != "127.0.0.1" || !cfg.whitelist_enabled {
                 return Err("Wake workspaces require loopback MCP and an enabled directory whitelist".into());
             }
+            crate::security::path::validate_managed_roots(&cfg.allowed_roots, &state.data_dir,
+                cfg.ssh_connections.iter().map(|c| c.key_path.clone()))?;
             if !matches!(spec.name,
                 "list_allowed_roots" | "list_directory" | "read_files" | "write_files" |
                 "edit_files" | "create_directory" | "remove_directory" | "delete_files" |
                 "move_files" | "copy_files" | "search_files" | "notebook_edit" |
-                "analyze_file" | "view_image" | "batch" | "change_sets"
+                "analyze_file" | "view_image" | "batch" | "change_sets" |
+                "run_command" | "wait_command" | "get_command_output" | "stop_command"
             ) {
                 return Err(format!("Tool {} is unavailable for managed Wake workspaces", spec.name));
             }

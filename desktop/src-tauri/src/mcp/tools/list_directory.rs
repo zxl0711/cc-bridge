@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -46,9 +46,10 @@ struct DirEntry {
 
 pub async fn handle(args: ListDirectoryArgs, state: &Arc<AppState>) -> Result<Value, String> {
     let config = state.config.read().await;
+    let roots = state.cached_roots();
     let resolved = security::path::resolve_safe_path_cached(
         &args.path,
-        &state.cached_roots(),
+        &roots,
         &config.exclude_patterns,
         config.whitelist_enabled,
     )?;
@@ -63,17 +64,19 @@ pub async fn handle(args: ListDirectoryArgs, state: &Arc<AppState>) -> Result<Va
     // 客户端 max_depth 无上界，强制限到硬上限；并用共享计数器限制总条目。
     let max_depth = args.max_depth.min(MAX_DEPTH_CAP);
     let counter = Arc::new(AtomicUsize::new(0));
-    let entries = walk_dir(&resolved, args.recursive, max_depth, 0, counter).await?;
+    let entries = walk_dir(&resolved, args.recursive, max_depth, 0, counter, &roots, &config).await?;
     Ok(crate::mcp::tools::text_result(&entries))
 }
 
-fn walk_dir(
-    dir: &Path,
+fn walk_dir<'a>(
+    dir: &'a Path,
     recursive: bool,
     max_depth: u32,
     current_depth: u32,
     counter: Arc<AtomicUsize>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<DirEntry>, String>> + Send + '_>>
+    roots: &'a [PathBuf],
+    config: &'a crate::config::BridgeConfig,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<DirEntry>, String>> + Send + 'a>>
 {
     Box::pin(walk_dir_inner(
         dir,
@@ -81,6 +84,8 @@ fn walk_dir(
         max_depth,
         current_depth,
         counter,
+        roots,
+        config,
     ))
 }
 
@@ -90,6 +95,8 @@ async fn walk_dir_inner(
     max_depth: u32,
     current_depth: u32,
     counter: Arc<AtomicUsize>,
+    roots: &[PathBuf],
+    config: &crate::config::BridgeConfig,
 ) -> Result<Vec<DirEntry>, String> {
     let t0 = std::time::Instant::now();
     let mut read_dir = tokio::fs::read_dir(dir)
@@ -109,6 +116,11 @@ async fn walk_dir_inner(
             break;
         }
         let full_path = entry.path();
+        if config.whitelist_enabled && security::path::resolve_safe_path_cached(
+            &full_path.to_string_lossy(), roots, &config.exclude_patterns, true
+        ).is_err() {
+            continue;
+        }
 
         let t1 = std::time::Instant::now();
         let metadata = match entry.metadata().await {
@@ -165,6 +177,8 @@ async fn walk_dir_inner(
                     max_depth,
                     current_depth + 1,
                     Arc::clone(&counter),
+                    roots,
+                    config,
                 )
                 .await
                 {

@@ -2505,6 +2505,8 @@ pub(super) async fn resolve_link(
         if cfg.host != "127.0.0.1" || !cfg.whitelist_enabled {
             return Err("Wake 工作空间要求 MCP 仅监听 127.0.0.1 并启用目录白名单，请先修改安全设置".into());
         }
+        crate::security::path::validate_managed_roots(&cfg.allowed_roots, &state.data_dir,
+            cfg.ssh_connections.iter().map(|c| c.key_path.clone()))?;
     }
     validate_identity(&saved)?;
     let client = WakeClient::new(config.clone())?;

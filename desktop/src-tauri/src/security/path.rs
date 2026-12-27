@@ -16,6 +16,30 @@ pub(crate) fn canonicalize_roots(roots: &[String]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Do not expose app credentials or a whole home directory through a managed
+/// workspace. Explicit project authorization is still required by each tool.
+pub(crate) fn validate_managed_roots(
+    roots: &[String],
+    data_dir: &Path,
+    key_paths: impl IntoIterator<Item = String>,
+) -> Result<(), String> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from).ok_or("Cannot locate home directory")?;
+    let home = std::fs::canonicalize(home).map_err(|_| "Cannot resolve home directory")?;
+    let mut protected = vec![data_dir.to_path_buf(), home.join(".ssh"), home.join(".claude"),
+        home.join(".aws"), home.join(".codex")];
+    protected.extend(key_paths.into_iter().filter(|p| !p.is_empty()).map(PathBuf::from));
+    let protected: Vec<_> = protected.into_iter().map(|p|
+        std::fs::canonicalize(&p).unwrap_or(p)).collect();
+    for root in canonicalize_roots(roots) {
+        if home.starts_with(&root) ||
+            protected.iter().any(|p| p.starts_with(&root) || root.starts_with(p)) {
+            return Err("Managed workspaces require specific project directories, not home or credential directories".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn resolve_safe_path(
     requested: &str,
     allowed_roots: &[String],
