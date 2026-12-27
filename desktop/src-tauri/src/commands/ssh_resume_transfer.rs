@@ -297,8 +297,8 @@ pub(super) async fn discard(state: &AppState, id: &str) -> Result<(), String> {
     };
     let mut guard = cell.try_lock().map_err(|_| "任务正在运行，请稍后重试")?;
     if let Some(part) = guard.as_ref().filter(|part| part.upload && part.prepared) {
-        let link = SshLink::from_config(&*state.config.read().await, &part.link.conn.id)?;
-        if !part.link.same_login(&link) {
+        let link = super::ssh_cmds::resolve_link(state, &part.link.conn.id, crate::wake::Intent::Passive, None).await?;
+        if !part.link.same_workspace_login(&link) {
             return Err("服务器连接已修改，无法清理原服务器上的续传文件".into());
         }
         let creds = resolve_link_secrets(&link, &state.data_dir)?;

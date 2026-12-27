@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use super::relay_tunnel_cmds;
 use super::ssh_cmds::{
-    find_ssh, load_link_parts, passphrase_prompt_in, password_prompt_in, prompt_tail,
+    find_ssh, load_link_parts, resolve_link, passphrase_prompt_in, password_prompt_in, prompt_tail,
     resolve_connect_secrets, ssh_base_args, strip_ansi, SshLink, CREDENTIAL_FILL_WINDOW,
 };
 use super::ssh_tunnel_process::{self as process, GuardRun, Output};
@@ -310,7 +310,7 @@ async fn start_tunnel(
     if !config.ssh_enabled {
         return Err("SSH 终端未启用，请先在设置中开启".into());
     }
-    let (conn, jump) = load_link_parts(&state, &id).await?;
+    let (conn, _) = load_link_parts(&state, &id).await?;
     let context = super::forward_context_cmds::context_for(&config, &state, &conn, &conn.forwards);
     if let Some(conflict) = context.conflicts.first() {
         return Err(conflict.message.clone());
@@ -331,7 +331,10 @@ async fn start_tunnel(
         }
         return Err("这条连接还没有启用的转发规则".into());
     }
-    let link = SshLink::new(conn, jump)?;
+    let link = resolve_link(&state, &id, crate::wake::Intent::Passive, passphrase.as_deref()).await?;
+    if !link.matches_saved_config(&config) {
+        return Err("服务器登录配置已变化，请重新连接。".into());
+    }
     let original = super::forward_takeover::RunningForward::capture(&state, &id)?;
     let previous_login = original.as_ref().filter(|old| old.same_login(&link));
     let password = password
@@ -471,7 +474,7 @@ pub(super) async fn start_owned_tunnel(
         return Err("隧道连接已暂停，请从接入卡恢复。".into());
     }
     drop(operation);
-    if !SshLink::from_config(&config, &link.conn.id)?.same_login(&link) {
+    if !link.matches_saved_config(&config) {
         return Err("服务器登录配置已变化，请重新接入。".into());
     }
     let runtime_id = crate::stable_connect::runtime_id(&link.conn.id);
@@ -525,8 +528,8 @@ pub(super) fn owned_tunnel_is_ready(
                 && crate::forward_ownership::same_route(&entry.rule, rule)
         })
         && tunnel.restart.as_ref().is_some_and(|restart| {
-            SshLink::new(restart.connection.clone(), restart.jump.clone())
-                .is_ok_and(|original| original.same_login(link))
+            SshLink::from_restart(restart, &state.data_dir)
+                .is_ok_and(|original| original.same_workspace_login(link))
         })
 }
 
@@ -554,14 +557,11 @@ pub(super) async fn start_plan(
             .jump
             .as_ref()
             .map(|jump| (&jump.host, jump.port, &jump.username));
-        let scope = serde_json::to_vec(&(
-            &id,
-            &link.conn.host,
-            link.conn.port,
-            &link.conn.username,
-            route,
-        ))
-        .unwrap();
+        let scope = if let Some(pin) = &link.pin {
+            serde_json::to_vec(&(&id, pin.alias(), &link.conn.username)).unwrap()
+        } else {
+            serde_json::to_vec(&(&id, &link.conn.host, link.conn.port, &link.conn.username, route)).unwrap()
+        };
         Arc::new(ManagedGuard::new(
             &state.data_dir,
             &scope,
@@ -587,7 +587,7 @@ pub(super) async fn start_plan(
         // 身份确认盘上凭据是不是自己写的，才能安全删掉。
         guard: guard.clone(),
     };
-    let plan = Plan {
+    let mut plan = Plan {
         id: id.clone(),
         link,
         ssh,
@@ -607,7 +607,7 @@ pub(super) async fn start_plan(
     // 监管线程拿走一份 clone：`shared` 后面还要读一次当前快照。
     let shared_in_thread = shared.clone();
     let handle =
-        std::thread::spawn(move || supervise(&app2, &plan, &stop, &shared_in_thread, &killer));
+        std::thread::spawn(move || supervise(&app2, &mut plan, &stop, &shared_in_thread, &killer));
     *tunnel.thread.lock().unwrap() = Some(handle);
     // 🔴 并发启动的兜底：两次 start 可能都越过上面的 `stop_and_wait` 才走到这里，
     // 后插入的会顶掉先插入的那条。被顶掉的监管线程再也等不到 stop 标志，ssh 进程
@@ -735,7 +735,7 @@ fn port_taken_stops_retry(managed: bool, reason: &str) -> bool {
 
 fn supervise(
     app: &AppHandle,
-    plan: &Plan,
+    plan: &mut Plan,
     stop: &Arc<AtomicBool>,
     status: &SharedStatus,
     killer: &StdMutex<Option<Killer>>,
@@ -748,7 +748,7 @@ fn supervise(
 
 fn supervise_loop(
     app: &AppHandle,
-    plan: &Plan,
+    plan: &mut Plan,
     stop: &Arc<AtomicBool>,
     status: &SharedStatus,
     killer: &StdMutex<Option<Killer>>,
@@ -858,6 +858,15 @@ fn supervise_loop(
             delay = RETRY_MIN;
             blind_tries.set(BLIND_TRIES);
         }
+        if plan.link.pin.is_some() {
+            // Never probe/reconnect to a stale dynamic IP. Wake refresh is GET
+            // only even when the network returns or the user retries a tunnel.
+            if !refresh_wake_link(app, plan, stop, status, delay) {
+                return;
+            }
+            delay = (delay * 2).min(RETRY_MAX);
+            continue;
+        }
         if !wait_to_reconnect(
             app,
             &plan.ssh,
@@ -869,6 +878,46 @@ fn supervise_loop(
             &blind_tries,
         ) {
             return;
+        }
+        delay = (delay * 2).min(RETRY_MAX);
+    }
+}
+
+/// An interruptible passive refresh loop; a stopped server stays stopped.
+fn refresh_wake_link(
+    app: &AppHandle,
+    plan: &mut Plan,
+    stop: &AtomicBool,
+    status: &SharedStatus,
+    delay: Duration,
+) -> bool {
+    let mut delay = delay;
+    let mut reason = "等待 Wake 工作空间可用".to_owned();
+    loop {
+        publish(app, stop, status, |s| {
+            s.wait_for_retry(reason.clone(), crate::connection_access::now_ms(), delay.as_millis() as u64);
+            true
+        });
+        let until = Instant::now() + delay;
+        while Instant::now() < until {
+            if stop.load(Ordering::SeqCst) || !login_still_current(plan) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let Some(state) = plan.state.upgrade() else { return false; };
+        let passphrase = plan.passphrase.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match tauri::async_runtime::block_on(resolve_link(
+            &state, &plan.link.conn.id, crate::wake::Intent::Passive, passphrase.as_deref(),
+        )) {
+            Ok(link) => {
+                if stop.load(Ordering::SeqCst) || !plan.link.same_workspace_login(&link) {
+                    return false;
+                }
+                plan.link = link;
+                return true;
+            }
+            Err(error) => reason = error,
         }
         delay = (delay * 2).min(RETRY_MAX);
     }
@@ -891,8 +940,7 @@ fn login_still_current(plan: &Plan) -> bool {
     {
         return false;
     }
-    SshLink::from_config(&config, &plan.link.conn.id)
-        .is_ok_and(|current| current.same_login(&plan.link))
+    plan.link.matches_saved_config(&config)
 }
 
 fn connected_for_retry(status: &TunnelStatus) -> bool {

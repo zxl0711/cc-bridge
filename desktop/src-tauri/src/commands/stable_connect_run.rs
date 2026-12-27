@@ -55,7 +55,10 @@ async fn configure_with_takeover(
 ) -> Result<Option<ReplacedTarget>, String> {
     let request = op.record.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let id = &request.connection_id;
-    let link = super::ssh_cmds::SshLink::from_config(config, id)?;
+    let link = super::ssh_cmds::resolve_link(state, id, crate::wake::Intent::Passive, passphrase.as_deref()).await?;
+    if !link.matches_saved_config(config) {
+        return Err("服务器登录配置已变化，请重新接入。".into());
+    }
     let runtime_id = stable::runtime_id(id);
     let saved = config
         .stable_connect

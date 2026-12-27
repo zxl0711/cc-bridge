@@ -612,6 +612,46 @@ impl SshLink {
             }
     }
 
+    pub(super) fn same_workspace_login(&self, other: &Self) -> bool {
+        if self.pin.is_some() && other.pin.is_some() {
+            let mut resolved = self.conn.clone();
+            resolved.host.clone_from(&other.conn.host);
+            resolved.port = other.conn.port;
+            return same_login(&resolved, &other.conn);
+        }
+        self.same_login(other)
+    }
+
+    /// A Wake address is ephemeral. Compare the saved identity without treating
+    /// an IP change as a change to the trusted workspace or device key.
+    pub(super) fn matches_saved_config(&self, config: &crate::config::BridgeConfig) -> bool {
+        if self.pin.is_some() {
+            let Some(saved) = config.ssh_connections.iter().find(|c| c.id == self.conn.id) else {
+                return false;
+            };
+            let mut resolved = self.conn.clone();
+            resolved.host.clone_from(&saved.host);
+            resolved.port = saved.port;
+            return saved.wake.is_some() && same_login(&resolved, saved);
+        }
+        Self::from_config(config, &self.conn.id).is_ok_and(|current| current.same_login(self))
+    }
+
+    /// Restore a previously resolved in-memory snapshot, not an arbitrary saved
+    /// address. The pinned handshake remains mandatory on every connection.
+    pub(super) fn from_restart(
+        restart: &crate::state::SshTunnelRestart,
+        data_dir: &Path,
+    ) -> Result<Self, String> {
+        let conn = restart.connection.clone();
+        if let Some(config) = &conn.wake {
+            validate_wake_connection(&conn)?;
+            let pin = crate::wake_ssh::SshPin::prepare(data_dir, config)?;
+            return Ok(Self { conn, jump: None, proxy: None, pin: Some(pin) });
+        }
+        Self::new(conn, restart.jump.clone())
+    }
+
     /// Pin both hops before any await, so editing a saved connection cannot redirect an in-flight token.
     pub(super) fn from_config(
         config: &crate::config::BridgeConfig,
@@ -2449,7 +2489,7 @@ pub(super) async fn fetch_link(
 /// Resolve only public connection metadata. Never write the dynamic address
 /// into the saved connection; all consumers must use the same pinned link.
 pub(super) async fn resolve_link(
-    state: &Arc<AppState>,
+    state: &AppState,
     id: &str,
     intent: crate::wake::Intent,
     passphrase: Option<&str>,
@@ -2508,7 +2548,7 @@ fn validate_wake_connection(conn: &SshConnection) -> Result<(), String> {
 /// 取连接配置 + 它的跳板机。**与 `fetch_link` 同源**，只是不吃 `State` ——
 /// 非命令层（`cc_session`）需要同一份解析，而它没有 `State` 可给。
 pub(super) async fn load_link_parts(
-    state: &Arc<AppState>,
+    state: &AppState,
     id: &str,
 ) -> Result<(SshConnection, Option<SshConnection>), String> {
     let c = state.config.read().await;

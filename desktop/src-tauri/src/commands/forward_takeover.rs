@@ -48,7 +48,7 @@ impl RunningForward {
                 .iter()
                 .map(|entry| entry.rule.clone())
                 .collect();
-            let link = SshLink::new(restart.connection.clone(), restart.jump.clone())?;
+            let link = SshLink::from_restart(restart, &state.data_dir)?;
             let password = restart
                 .password
                 .lock()
@@ -76,11 +76,22 @@ impl RunningForward {
         state: &Arc<AppState>,
         rules: Vec<ForwardRule>,
     ) -> Result<(), String> {
+        let link = if self.link.pin.is_some() {
+            let link = super::ssh_cmds::resolve_link(
+                state, &self.link.conn.id, crate::wake::Intent::Passive, self.passphrase.as_deref(),
+            ).await?;
+            if !self.link.same_workspace_login(&link) {
+                return Err("服务器登录配置已变化，请重新连接。".into());
+            }
+            link
+        } else {
+            self.link.clone()
+        };
         start_plan(
             app.clone(),
             state.clone(),
             self.id.clone(),
-            self.link.clone(),
+            link,
             rules,
             self.password.clone(),
             self.passphrase.clone(),
@@ -168,8 +179,7 @@ impl Takeover {
             if let Some(original) = change.original {
                 let config = state.config.read().await;
                 let can_restore = config.ssh_enabled
-                    && SshLink::from_config(&config, &original.link.conn.id)
-                        .is_ok_and(|current| original.link.same_login(&current));
+                    && original.link.matches_saved_config(&config);
                 drop(config);
                 if can_restore {
                     if let Err(error) = original.start(app, state, original.rules.clone()).await {

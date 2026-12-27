@@ -119,7 +119,10 @@ pub(super) async fn read_remote(
     if signature.is_some_and(|value| value != expected) {
         return Err("服务器配置已变化，请重新检查。".into());
     }
-    let link = super::ssh_cmds::SshLink::from_config(&config, id)?;
+    let link = super::ssh_cmds::resolve_link(state, id, crate::wake::Intent::Passive, passphrase.as_deref()).await?;
+    if !link.matches_saved_config(&config) {
+        return Err("服务器登录配置已变化，请重新检查。".into());
+    }
     // 多设备开关由调用方给（草稿可能还没落库）；没给就按已保存的连接记录取。
     let multi = multi.unwrap_or_else(|| {
         config
@@ -366,3 +369,4 @@ mod tests {
         assert_eq!(hit.id, "user-entry");
     }
 }
+
