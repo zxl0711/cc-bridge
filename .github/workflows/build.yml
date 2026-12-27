@@ -7,7 +7,7 @@ on:
     # 为什么要加 main（2026-09-02）：之前只有 `pull_request` 会触发，而发版流程里
     # `git push origin main` 是**直推**的（不走 PR）——于是真正入主线的那一次推送
     # 反而没有任何 CI。下面各 job 的 `if:` 已经按“非 tag”分流，无需再改。
-    branches: [main]
+    branches: [main, feat/native-wake-v1]
     tags: ['v*']
   pull_request:
     branches: [main]
