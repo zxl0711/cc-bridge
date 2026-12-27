@@ -22,6 +22,8 @@ fn profile(root: &std::path::Path, temp: &std::path::Path) -> Result<String, Str
     let root = quoted(root)?;
     let temp = quoted(temp)?;
     // No network, GUI, Mach services, or inherited access to user credentials.
+    // dyld opens "/" itself at startup and aborts (SIGABRT) if that is denied; the
+    // literal rule exposes only top-level names, not the contents of any subdirectory.
     // Limit writes to the chosen project and a fresh private scratch directory.
     Ok(format!(r#"(version 1)
 (deny default)
@@ -29,6 +31,7 @@ fn profile(root: &std::path::Path, temp: &std::path::Path) -> Result<String, Str
 (allow sysctl-read)
 (allow file-read-metadata (literal "/") (literal "/private") (literal "/private/var")
     (literal "/Users") (literal "/Volumes") (literal "/opt") (literal "/usr"))
+(allow file-read-data (literal "/"))
 (allow file-read* (subpath "/System") (subpath "/usr/bin") (subpath "/usr/lib")
     (subpath "/usr/libexec") (subpath "/usr/share") (subpath "/bin") (subpath "/sbin")
     (subpath "/Library/Developer/CommandLineTools")
@@ -178,13 +181,23 @@ mod tests {
         let p = profile(&root, &scratch).unwrap();
         let run = |program: &str, args: &[&str]| {
             Command::new("/usr/bin/sandbox-exec").arg("-p").arg(&p).arg(program)
-                .args(args).current_dir(&root).status().unwrap().success()
+                .args(args).current_dir(&root).output().unwrap()
         };
-        assert!(run("/bin/bash", &["-c", "echo ok > allowed.txt"]));
-        assert!(!run("/bin/cat", &[outside.to_str().unwrap()]));
-        assert!(!run("/usr/bin/touch", &[outside.to_str().unwrap()]));
+        // A denied operation must be a normal non-zero exit. A signal means the program
+        // never started, which would make every "cannot" assertion pass vacuously.
+        let denied = |program: &str, args: &[&str]| {
+            let out = run(program, args);
+            assert!(out.status.code().is_some(), "{program} did not start: {out:?}");
+            !out.status.success()
+        };
+        let out = run("/bin/bash", &["-c", "echo ok > allowed.txt"]);
+        assert!(out.status.success(), "{out:?}");
+        let out = run("/bin/cat", &["allowed.txt"]);
+        assert!(out.status.success() && out.stdout == b"ok\n", "{out:?}");
+        assert!(denied("/bin/cat", &[outside.to_str().unwrap()]));
+        assert!(denied("/usr/bin/touch", &[outside.to_str().unwrap()]));
         std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
-        assert!(!run("/bin/cat", &["link"]));
+        assert!(denied("/bin/cat", &["link"]));
         assert_eq!(std::fs::read_to_string(outside).unwrap(), "private");
     }
 }
