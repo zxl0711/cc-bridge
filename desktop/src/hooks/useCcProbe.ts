@@ -11,7 +11,7 @@ import type { CcProbe } from "../lib/ccEventTypes";
  * `runProbe` 由调用方给（`useCcSession` 的那个，内部还管着 claudePath 缓存），
  * 这里只包一层「正在探」的界面状态。
  */
-export function useCcProbe(runProbe: () => Promise<CcProbe | null>, targetId: string) {
+export function useCcProbe(runProbe: (wake?: boolean) => Promise<CcProbe | null>, targetId: string, wakeOnRetry = false) {
   const [probing, setProbing] = useState(false);
 
   useEffect(() => {
@@ -28,8 +28,9 @@ export function useCcProbe(runProbe: () => Promise<CcProbe | null>, targetId: st
 
   const retry = useCallback(() => {
     setProbing(true);
-    void runProbe().finally(() => setProbing(false));
-  }, [runProbe]);
+    void (wakeOnRetry ? runProbe(true) : runProbe()).finally(() => setProbing(false));
+  }, [runProbe, wakeOnRetry]);
 
   return { probing, retry };
 }
+

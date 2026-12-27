@@ -170,7 +170,8 @@ export function CcPane({
   };
 
   // 进页面 / 换目标时探一次 + 手动重试。`runProbe` 是 useCallback 稳定的，不会反复触发。
-  const { probing, retry: retryProbe } = useCcProbe(session.runProbe, targetId);
+  const wakeOnRetry = targets.some(t => t.id === targetId && t.wake);
+  const { probing, retry: retryProbe } = useCcProbe(session.runProbe, targetId, wakeOnRetry);
 
   /**
    * 润色草稿：一次性的 `claude -p`，结果只回输入框，不进对话流、不占上下文。
@@ -212,7 +213,7 @@ export function CcPane({
       <CcPaneHead
         onToggleSidebar={onToggleSidebar} sidebarExpanded={sidebarExpanded} compact={compact}
         onFind={() => setFindRequest((n) => n + 1)}
-        connectionStatus={probing ? "检查连接中…" : session.probe?.found === false ? "环境不可用" : session.probe?.found ? "Claude Code 可用" : undefined}
+        connectionStatus={probing ? "检查连接中…" : session.probe?.found === false ? (wakeOnRetry ? "点击重试可唤醒服务器" : "环境不可用") : session.probe?.found ? "Claude Code 可用" : undefined}
         unavailable={session.probe?.found === false} probing={probing} onRetry={retryProbe}
         onSettings={targetId ? () => onNavigate("terminal") : undefined}
         bar={bar}
@@ -271,3 +272,4 @@ export function CcPane({
     </CcConversationLayout></div></ConversationEnvironment.Provider>
   );
 }
+

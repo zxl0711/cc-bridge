@@ -4,6 +4,7 @@ import { Modal } from "../ui/Modal";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Icon } from "../ui/icon";
+import { SshWakeFields } from "./SshWakeFields";
 import { SshAuthFields, Field } from "./SshAuthFields";
 import { SshJumpField, SshConnectionRoute } from "./SshConnectionAdvanced";
 import { useSshConnectionForm } from "./useSshConnectionForm";
@@ -66,6 +67,7 @@ export function SshConnectionDialog(props: Props) {
             {props.groups && <Field label="分组" htmlFor={`${id}-group`}>
               <SuggestionInput styled id={`${id}-group`} suggestions={props.groups} autoComplete="off" value={form.group ?? ""} placeholder="未分组" onValueChange={group => set("group", group)}/>
             </Field>}
+            <SshWakeFields key={`${initial?.id ?? "new"}-${open}`} form={form} set={set}/>
             <SshJumpField form={form} connections={connections} onChange={v => set("proxyJumpId", v)}/>
           </section>
           <section className="ssh-connection-column" aria-label="身份验证">

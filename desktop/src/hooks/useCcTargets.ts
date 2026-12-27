@@ -4,7 +4,7 @@ import { invoke } from "../lib/tauri";
 import type { SshConnectionList } from "../lib/types";
 
 /** 一个「在哪跑」的选项：`id` 为空串 = 本机。 */
-export type CcTarget = { id: string; label: string };
+export type CcTarget = { id: string; label: string; wake?: boolean };
 
 /**
  * 目标列表（本机 + 在用的 SSH 连接）。
@@ -23,7 +23,7 @@ export function useCcTargets(): CcTarget[] {
   return useMemo(
     () => [
       { id: "", label: "本机" },
-      ...(data?.connections ?? []).map((c) => ({ id: c.id, label: c.name || c.host })),
+      ...(data?.connections ?? []).map((c) => ({ id: c.id, label: c.name || c.host, ...(c.wake && { wake: true }) })),
     ],
     [data?.connections],
   );
@@ -33,3 +33,4 @@ export function useCcTargets(): CcTarget[] {
 export function targetLabel(targets: CcTarget[], id: string | null | undefined): string {
   return targets.find((t) => t.id === (id ?? ""))?.label ?? "本机";
 }
+

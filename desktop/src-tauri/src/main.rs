@@ -1724,6 +1724,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::ssh_list_connections,
             commands::ssh_update_group,
             commands::ssh_save_connection,
+            commands::ssh_wake_generate_device,
+            commands::ssh_wake_prepare,
             commands::ssh_read_openssh_config,
             commands::ssh_probe_clients,
             commands::ssh_import_read,

@@ -65,6 +65,7 @@ mod service_control;
 mod ssh_batch_cmds;
 /// SSH 终端（面板内交互终端，首版密码登录）。
 mod ssh_cmds;
+mod wake_cmds;
 /// 解开第三方 SSH 客户端存的密码（纯计算，不碰磁盘、不碰配置）。
 mod ssh_decrypt;
 /// SSH 远程文件读/写/本机编辑器打开（A+C 方案，复用 ssh_cmds 的 helper 与 scp 通道）。
@@ -135,6 +136,7 @@ pub use server::*;
 pub use service_control::*;
 pub use ssh_batch_cmds::*;
 pub use ssh_cmds::*;
+pub use wake_cmds::*;
 pub use ssh_decrypt::*;
 pub use ssh_file_cmds::*;
 pub use ssh_group_cmds::*;
@@ -158,3 +160,4 @@ pub use ui_diag_cmds::*;
 pub use update::*;
 pub use update_policy::*;
 pub use update_safety::*;
+

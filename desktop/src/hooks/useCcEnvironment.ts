@@ -21,10 +21,14 @@ export function useCcEnvironment(targetRef: MutableRefObject<CcTarget>, errors: 
   const probeAttemptRef = useRef(0);
   const errorsRef = useRef(errors);
   errorsRef.current = errors;
-  const runProbe = useCallback(async (): Promise<CcProbe | null> => {
+  const runProbe = useCallback(async (wake = false): Promise<CcProbe | null> => {
     const t = targetRef.current;
     const attempt = ++probeAttemptRef.current;
     try {
+      if (wake && t.connectionId) {
+        await invoke("ssh_wake_prepare", { connectionId: t.connectionId });
+        if (attempt !== probeAttemptRef.current || t.connectionId !== targetRef.current.connectionId) return null;
+      }
       const res = await invoke<CcProbe>("cc_probe", {
         connectionId: t.connectionId,
         claudePath: t.claudePath,
@@ -54,3 +58,4 @@ export function useCcEnvironment(targetRef: MutableRefObject<CcTarget>, errors: 
 
   return { probe, runProbe, probeRef };
 }
+

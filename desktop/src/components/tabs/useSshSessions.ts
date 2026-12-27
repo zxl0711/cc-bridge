@@ -109,7 +109,7 @@ export function useSshSessions() {
       setConnectionErrors(prev => ({ ...prev, [conn.id]: "" }));
       try {
         const sessionId = await invoke<string>("ssh_connect", {
-          args: { connectionId: conn.id, rows: INITIAL_ROWS, cols: INITIAL_COLS, ...opts?.credentials, ...(opts?.startup && { startup: opts.startup }) },
+          args: { connectionId: conn.id, rows: INITIAL_ROWS, cols: INITIAL_COLS, ...(conn.wake && { wake: true }), ...opts?.credentials, ...(opts?.startup && { startup: opts.startup }) },
         });
         // An explicit reconnect owns exactly one tab. Close the transport if that tab was dismissed meanwhile.
         const previous = opts?.intoTab ? sessionsRef.current.find(session => session.tabId === opts.intoTab) : undefined;

@@ -77,6 +77,7 @@ export function useStableConnect(status: StaticStatus | undefined, draft?: Stabl
     // Snapshot the selected server and credentials for this attempt; never cache secrets.
     update({ credentials: {} });
     try {
+      if (connection.wake) await invoke("ssh_wake_prepare", { connectionId: selectedId });
       const result = await invoke<StableConnectSnapshot>("stable_connect_start", { connectionId: selectedId, ...request, access: request.access ?? null, projectPath: request.scope === "user" ? "" : request.projectPath.trim(), password: credentials.password ?? null, passphrase: credentials.passphrase ?? null });
       const outcome = result.connections.find(c => c.connectionId === selectedId);
       const replaced = result.replaced;
@@ -132,3 +133,4 @@ export function useStableConnect(status: StaticStatus | undefined, draft?: Stabl
     error, retry: () => { void snapshot.refetch(); void servers.refetch(); } };
 }
 export type StableConnectState = ReturnType<typeof useStableConnect>;
+
