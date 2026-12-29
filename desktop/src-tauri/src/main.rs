@@ -1148,6 +1148,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // D 方案：russh 长连接的兜底回收（主要释放是显式 drop）。
                             // 本就在 async 块里，直接 await，不必再套一层 spawn。
                             commands::gc_russh_sessions(&gc_state).await;
+                            let remote_state = gc_state.clone();
+                            if let Err(error) = tokio::task::spawn_blocking(move || {
+                                remote_state.gc_remote_claude();
+                            })
+                            .await
+                            {
+                                log::warn!("回收闲置远程 Claude 会话失败：{error}");
+                            }
                             // 手机已配对设备：全部令牌都过了 7 天的随手清掉，列表才不会越攒越长。
                             // try_lock：这一刻有人正好在读写设备表就跳过，下一轮再来。
                             if let Ok(conn) = gc_state.db.try_lock() {

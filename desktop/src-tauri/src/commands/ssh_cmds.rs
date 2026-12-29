@@ -2184,6 +2184,7 @@ pub async fn ssh_connect(
     state.ssh_sessions.insert(
         session_id.clone(),
         crate::state::SshSession {
+            connection_id: conn.id.clone(),
             label: if link.conn.name.trim().is_empty() {
                 link.conn.host.clone()
             } else {
@@ -2669,8 +2670,9 @@ pub(super) async fn load_link_parts(
 pub(crate) async fn ssh_link_args(
     state: &Arc<AppState>,
     id: &str,
+    intent: crate::wake::Intent,
 ) -> Result<(Vec<String>, String), String> {
-    let link = resolve_link(state, id, crate::wake::Intent::Passive, None).await?;
+    let link = resolve_link(state, id, intent, None).await?;
     let destination = format!("{}@{}", link.conn.username, link.conn.host);
     Ok((ssh_base_args(&link, "-p"), destination))
 }

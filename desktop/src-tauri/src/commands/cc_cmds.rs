@@ -169,18 +169,38 @@ pub async fn cc_probe(
     if !state.config.read().await.ssh_enabled {
         return Err("SSH 终端未启用，无法在远端运行".into());
     }
-    let (ssh_args, destination) = ssh_link_args(state.inner(), &conn_id).await?;
+    let (ssh_args, destination) =
+        ssh_link_args(state.inner(), &conn_id, crate::wake::Intent::Passive).await?;
+    probe_remote(&ssh_args, &destination).await
+}
+
+async fn probe_remote(ssh_args: &[String], destination: &str) -> Result<CcProbe, String> {
     let program = spawn::resolve_program("ssh")
         .or_else(|_| spawn::resolve_program("ssh.exe"))
         .map_err(|e| format!("未检测到系统 OpenSSH 客户端：{e}"))?;
-    let target = destination.clone();
-    let mut args = ssh_args;
+    let target = destination.to_owned();
+    let mut args = ssh_args.to_vec();
     args.push("--".into());
-    args.push(destination);
+    args.push(target.clone());
     args.push(channel::probe_script().to_string());
     tauri::async_runtime::spawn_blocking(move || probe_remote_sync(&program, &args, target))
         .await
         .map_err(|e| format!("探测任务失败：{e}"))
+}
+
+async fn remote_claude_path(
+    requested: Option<String>,
+    ssh_args: &[String],
+    destination: &str,
+) -> Result<String, String> {
+    if let Some(path) = requested {
+        return Ok(path);
+    }
+    let probe = probe_remote(ssh_args, destination).await?;
+    if !probe.found {
+        return Err(probe.message);
+    }
+    Ok(probe.path)
 }
 
 /// `cc_start` 的入参。
@@ -289,7 +309,7 @@ pub async fn cc_start(
         // 待会儿按需覆盖：目标变了就不能带上一个目标的 session id。
         resume: cc.shared().resume_id(),
     };
-    let path_hint = clean(req.claude_path).unwrap_or_else(|| "claude".to_string());
+    let requested_path = clean(req.claude_path);
     let conn_id = clean(req.connection_id);
 
     // 🔴 目标变了（换机器 / 换目录）必须先把旧进程收掉，并且**清掉 session id**。
@@ -320,6 +340,7 @@ pub async fn cc_start(
     // 在聊天界面里是不可接受的。进程死了才走下面「新起 + --resume」那条路。
     let facts = cc.shared().facts();
     let reuse_settings = same_launch_preferences(&facts, &spec);
+    let path_hint = requested_path.or(facts.claude_path.filter(|_| !target_changed));
     if cc.is_running() && !reuse_settings {
         if cc.shared().active_task_count()? > 0 {
             return Err("还有后台任务在执行，请等任务结束再切换模型或审批模式。草稿已保留".into());
@@ -346,49 +367,52 @@ pub async fn cc_start(
         ..spec
     };
 
-    // 先记下「这一轮在哪跑」，落盘和恢复都要它。
-    // 🔴 `claude_path` 必须在里面：远端续聊是非登录 bash，没有绝对路径就等于
-    // 「远端没装 claude」—— 而这三个字段（连接/目录/可执行文件）在本地测试里
-    // 全是空值，最容易被「本机通过」骗过去。
-    cc.shared().set_facts(SessionFacts {
-        connection_id: conn_id.clone().unwrap_or_default(),
-        cwd: spec.cwd.clone(),
-        claude_path: Some(path_hint.clone()),
-        model: spec.model.clone(),
-        permission_mode: spec.permission_mode.clone(),
-    });
-
-    let launch = match conn_id {
+    let (launch, path_hint) = match conn_id.as_deref() {
         None => {
+            let path_hint = path_hint.unwrap_or_else(|| "claude".to_string());
             let (program, args) = channel::local_command(&path_hint, &spec)?;
-            // 留空 ⇒ 家用目录，**不能**用当前进程的 cwd：那是 cc-bridge 的安装目录，
-            // 让 agent 在安装目录里乱翻是最容易出事的默认值。
+            // 留空 ⇒ 家用目录；不能用 cc-bridge 安装目录。
             let dir = spec.cwd.as_deref().map(PathBuf::from).or_else(home_dir);
             if let Some(d) = dir.as_deref() {
                 if !d.is_dir() {
                     return Err(format!("工作目录不存在：{}", d.display()));
                 }
             }
-            manager::local_launch(&program.to_string_lossy(), args, dir.as_deref())
+            (
+                manager::local_launch(&program.to_string_lossy(), args, dir.as_deref()),
+                path_hint,
+            )
         }
         Some(id) => {
             if !state.config.read().await.ssh_enabled {
                 return Err("SSH 终端未启用，无法在远端运行".into());
             }
-            let (ssh_args, destination) = ssh_link_args(state.inner(), &id).await?;
+            let (ssh_args, destination) =
+                ssh_link_args(state.inner(), id, crate::wake::Intent::Connect).await?;
+            let path_hint = remote_claude_path(path_hint, &ssh_args, &destination).await?;
             let (program, args) =
                 channel::remote_command(&ssh_args, &destination, &path_hint, &spec)?;
-            // 远端 cwd 由引导脚本自己 `cd`，不能进 `Command::current_dir`
-            // —— 那是本机路径，喂给 ssh 只会得到一句看不懂的报错。
-            Launch {
-                program,
-                args,
-                env: Vec::new(),
-                cwd: None,
-            }
+            (
+                Launch {
+                    program,
+                    args,
+                    env: Vec::new(),
+                    // The remote bootstrap sets its own working directory.
+                    cwd: None,
+                },
+                path_hint,
+            )
         }
     };
 
+    // The original target and absolute executable path are needed for resume after disconnect.
+    cc.shared().set_facts(SessionFacts {
+        connection_id: conn_id.unwrap_or_default(),
+        cwd: spec.cwd.clone(),
+        claude_path: Some(path_hint),
+        model: spec.model.clone(),
+        permission_mode: spec.permission_mode.clone(),
+    });
     let sink = Arc::new(TauriSink::new(app.clone(), Arc::clone(cc.shared())));
     cc.start(launch, sink)?;
 
@@ -927,31 +951,11 @@ pub async fn cc_polish(
             if !state.config.read().await.ssh_enabled {
                 return Err("SSH 终端未启用，无法在远端运行".into());
             }
-            let (ssh_args, destination) = ssh_link_args(state.inner(), &id).await?;
+            let (ssh_args, destination) =
+                ssh_link_args(state.inner(), &id, crate::wake::Intent::Passive).await?;
             // 远端必须用绝对路径（非登录 bash 没有 `~/.local/bin` 的 PATH）。
             // 调用方给过就用；否则先探一次 —— 与 `cc_probe` 同一条路。
-            let hint = match clean(req.claude_path) {
-                Some(p) => p,
-                None => {
-                    let program = spawn::resolve_program("ssh")
-                        .or_else(|_| spawn::resolve_program("ssh.exe"))
-                        .map_err(|e| format!("未检测到系统 OpenSSH 客户端：{e}"))?;
-                    let mut args = ssh_args.clone();
-                    args.push("--".into());
-                    args.push(destination.clone());
-                    args.push(channel::probe_script().to_string());
-                    let target = destination.clone();
-                    let probe = tauri::async_runtime::spawn_blocking(move || {
-                        probe_remote_sync(&program, &args, target)
-                    })
-                    .await
-                    .map_err(|e| format!("探测任务失败：{e}"))?;
-                    if !probe.found {
-                        return Err(probe.message);
-                    }
-                    probe.path
-                }
-            };
+            let hint = remote_claude_path(clean(req.claude_path), &ssh_args, &destination).await?;
             let (program, args) = channel::polish_remote(&ssh_args, &destination, &hint)?;
             // 远端 cwd 由调用方在本地判过存在性即可，ssh 不带 current_dir。
             Launch {

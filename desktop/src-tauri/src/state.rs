@@ -36,6 +36,7 @@ pub struct CwdSession {
 /// 持续推本会话专属的 `ssh_output_<hex>` 事件给前端，writer 接收前端键入，child 为 ssh 进程。
 /// `master` 仅用于 `set_size`（窗口缩放）；writer 自身即 PTY stdin 通道。
 pub struct SshSession {
+    pub connection_id: String,
     pub label: String,
     pub output: Arc<crate::ssh_output::OutputFlow>,
     pub startup_ready: Arc<AtomicBool>,
@@ -638,6 +639,16 @@ impl AppState {
         }
     }
 
+    /// Release idle chat transports while preserving open terminals and file transfers.
+    pub fn gc_remote_claude(&self) {
+        self.cc.reap_idle_remote(|connection_id| {
+            !self.ssh_transfers.is_empty()
+                || self.ssh_sessions.iter().any(|terminal| {
+                    terminal.connection_id == connection_id && terminal.exited.is_none()
+                })
+        });
+    }
+
     /// 关掉某个连接的 helper（连接被删 / helper 坏了时调）。
     pub fn drop_ssh_helper(&self, connection_id: &str) {
         if let Some((_, sess)) = self.ssh_helpers.remove(connection_id) {
@@ -994,6 +1005,7 @@ mod tests {
         state.ssh_sessions.insert(
             "dead".into(),
             SshSession {
+                connection_id: String::new(),
                 label: "dead".into(),
                 output: Arc::default(),
                 startup_ready: Arc::new(AtomicBool::new(true)),
