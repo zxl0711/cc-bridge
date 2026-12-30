@@ -1,7 +1,7 @@
 //! Private, per-attempt loopback relay for measuring managed SSH forwarding.
-use std::io;
+use std::{io, net::SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -12,6 +12,20 @@ use tokio::time;
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
 const COPY_BUFFER_SIZE: usize = 32 * 1024;
+static MANAGED_HTTP_PEERS: LazyLock<dashmap::DashSet<SocketAddr>> =
+    LazyLock::new(dashmap::DashSet::new);
+
+pub(crate) fn managed_http_peer(peer: SocketAddr) -> bool {
+    MANAGED_HTTP_PEERS.contains(&peer)
+}
+
+struct ManagedHttpPeer(SocketAddr);
+
+impl Drop for ManagedHttpPeer {
+    fn drop(&mut self) {
+        MANAGED_HTTP_PEERS.remove(&self.0);
+    }
+}
 
 #[derive(Default)]
 struct Counters {
@@ -41,19 +55,25 @@ impl Drop for Relay {
 impl Relay {
     pub async fn start(
         target: (String, u16),
+        close_http_keepalive: bool,
         on_activity: impl Fn(ByteDelta) + Send + 'static,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
-        let task = tokio::spawn(serve(listener, target, on_activity));
+        let task = tokio::spawn(serve(listener, target, close_http_keepalive, on_activity));
         Ok(Self { port, task })
     }
 }
 
-async fn serve(listener: TcpListener, target: (String, u16), on_activity: impl Fn(ByteDelta)) {
+async fn serve(
+    listener: TcpListener,
+    target: (String, u16),
+    close_http_keepalive: bool,
+    on_activity: impl Fn(ByteDelta),
+) {
     let counters = Arc::new(Counters::default());
     tokio::select! {
-        _ = forward_connections(listener, target, &counters) => {},
+        _ = forward_connections(listener, target, close_http_keepalive, &counters) => {},
         _ = report_activity(&counters, on_activity) => {},
     }
 }
@@ -61,6 +81,7 @@ async fn serve(listener: TcpListener, target: (String, u16), on_activity: impl F
 async fn forward_connections(
     listener: TcpListener,
     target: (String, u16),
+    close_http_keepalive: bool,
     counters: &Arc<Counters>,
 ) {
     let mut streams = JoinSet::new();
@@ -71,7 +92,7 @@ async fn forward_connections(
                     let target = target.clone();
                     let counters = counters.clone();
                     streams.spawn(async move {
-                        let _ = forward(socket, target, &counters).await;
+                        let _ = forward(socket, target, close_http_keepalive, &counters).await;
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => continue,
@@ -103,9 +124,17 @@ async fn report_activity(counters: &Counters, on_activity: impl Fn(ByteDelta)) {
 async fn forward(
     mut source: TcpStream,
     target: (String, u16),
+    close_http_keepalive: bool,
     counters: &Counters,
 ) -> io::Result<()> {
     let mut local = TcpStream::connect((target.0.as_str(), target.1)).await?;
+    let _managed = if close_http_keepalive {
+        let peer = local.local_addr()?;
+        MANAGED_HTTP_PEERS.insert(peer);
+        Some(ManagedHttpPeer(peer))
+    } else {
+        None
+    };
     source.set_nodelay(true)?;
     local.set_nodelay(true)?;
     let (from_remote, to_remote) = source.split();
@@ -159,22 +188,24 @@ mod tests {
             let target = ("127.0.0.1".into(), service.local_addr().unwrap().port());
             let (a_tx, mut a_rx) = mpsc::unbounded_channel();
             let (b_tx, mut b_rx) = mpsc::unbounded_channel();
-            let a = Relay::start(target, move |delta| a_tx.send(delta).unwrap())
+            let a = Relay::start(target, true, move |delta| a_tx.send(delta).unwrap())
                 .await
                 .unwrap();
             let b = Relay::start(
                 ("127.0.0.1".into(), service.local_addr().unwrap().port()),
+                false,
                 move |delta| b_tx.send(delta).unwrap(),
             )
             .await
             .unwrap();
             let mut remote = TcpStream::connect(("127.0.0.1", a.port)).await.unwrap();
-            let (mut local, _) = service.accept().await.unwrap();
+            let (mut local, peer) = service.accept().await.unwrap();
 
             remote.write_all(b"mcp").await.unwrap();
             let mut request = [0; 3];
             local.read_exact(&mut request).await.unwrap();
             assert_eq!(&request, b"mcp");
+            assert!(managed_http_peer(peer));
             assert_eq!(
                 a_rx.recv().await.unwrap(),
                 ByteDelta {

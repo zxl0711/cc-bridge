@@ -658,8 +658,31 @@ impl AppState {
 
     /// Release idle chat transports while preserving open terminals and file transfers.
     pub fn gc_remote_claude(&self) {
-        self.cc
-            .reap_idle_remote(|connection_id| self.remote_tools_busy(connection_id));
+        let managed: std::collections::HashSet<_> = self
+            .config
+            .blocking_read()
+            .ssh_connections
+            .iter()
+            .filter(|conn| conn.uses_managed_ec2_idle())
+            .map(|conn| conn.id.clone())
+            .collect();
+        self.cc.reap_idle_remote(
+            |connection_id| self.remote_tools_busy(connection_id),
+            |connection_id| managed.contains(connection_id),
+            || !self.ssh_transfers.is_empty(),
+        );
+    }
+
+    pub(crate) fn mcp_background_busy(&self) -> bool {
+        self.running_commands.iter().any(|command| {
+            command.child.is_some()
+                && (command
+                    .exit_code
+                    .try_lock()
+                    .map_or(true, |exit| exit.is_none())
+                    || !command.stdout_done.load(Ordering::Acquire)
+                    || !command.stderr_done.load(Ordering::Acquire))
+        })
     }
 
     pub(crate) fn remote_tools_busy(&self, connection_id: &str) -> bool {

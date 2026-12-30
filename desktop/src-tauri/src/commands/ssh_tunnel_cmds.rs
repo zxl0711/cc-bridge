@@ -537,7 +537,9 @@ pub async fn gc_chat_tunnels(app: &AppHandle, state: &Arc<AppState>) {
         .filter_map(|tunnel| {
             let connection = tunnel.key().strip_prefix("stable:")?;
             let lease = tunnel.chat_lease.lock().unwrap_or_else(|p| p.into_inner());
-            (chat_lease_unused(lease.as_ref()) && !state.remote_tools_busy(connection))
+            (chat_lease_unused(lease.as_ref())
+                && !state.remote_tools_busy(connection)
+                && !managed_mcp_background_busy(state, &tunnel))
                 .then(|| tunnel.key().clone())
         })
         .collect();
@@ -545,11 +547,23 @@ pub async fn gc_chat_tunnels(app: &AppHandle, state: &Arc<AppState>) {
         let Some(connection_id) = id.strip_prefix("stable:") else {
             continue;
         };
-        if !state.remote_tools_busy(connection_id) && stop_and_release(state, &id).await {
+        let background_busy = state
+            .ssh_tunnels
+            .get(&id)
+            .is_some_and(|tunnel| managed_mcp_background_busy(state, &tunnel));
+        if !state.remote_tools_busy(connection_id)
+            && !background_busy
+            && stop_and_release(state, &id).await
+        {
             let _ = app.emit(STATUS_EVENT, TunnelStatus::stopped(id.clone()));
             super::stable_connect_cmds::changed(app, Some(connection_id));
         }
     }
+}
+
+fn managed_mcp_background_busy(state: &AppState, tunnel: &SshTunnel) -> bool {
+    tunnel.restart.as_ref().is_some_and(|restart| restart.connection.uses_managed_ec2_idle())
+        && state.mcp_background_busy()
 }
 
 fn chat_lease_unused(lease: Option<&Arc<()>>) -> bool {
@@ -790,6 +804,12 @@ pub(super) fn tunnel_args(link: &SshLink, id: &str, rules: &[ForwardRule]) -> Ve
         // Windows OpenSSH needs terminal mode to forward submitted heartbeat frames promptly.
         args.extend(["-tt".into(), "-v".into()]);
         args.extend(["-o".into(), "ExitOnForwardFailure=yes".into()]);
+        if link.pin.is_some() && link.conn.uses_managed_ec2_idle() {
+            args.extend([
+                "-S".into(), "none".into(), "-o".into(), "ForwardAgent=no".into(),
+                "-o".into(), "ForwardX11=no".into(),
+            ]);
+        }
         // A stalled VPN handshake must finish before the 30s credential fill window expires.
         args.extend(["-o".into(), "ConnectTimeout=10".into()]);
     } else {
@@ -1203,15 +1223,31 @@ fn run_once(
     }
     // Keep the logical rule in TunnelStatus so matching, rollback and fixed remote ports
     // are independent of the disposable localhost listener for this SSH attempt.
+    let managed_idle = plan.guard.is_some()
+        && plan.link.pin.is_some()
+        && plan.link.conn.uses_managed_ec2_idle()
+        && rules[0].listen_host == "127.0.0.1";
     let _relay = plan
         .guard
         .as_ref()
-        .and_then(|_| attach_traffic_relay(app, plan, &mut rules[0], stop, status));
+        .and_then(|_| attach_traffic_relay(app, plan, &mut rules[0], stop, status, managed_idle));
     let mut args = tunnel_args(&plan.link, &plan.id, &rules);
     let guard_run = plan.guard.as_ref().map(|guard| {
         let attempt = guard.attempt();
-        args.push(attempt.command());
-        Arc::new(GuardRun::serve(guard.clone(), attempt, stop.clone()))
+        args.push(if managed_idle {
+            attempt.managed_idle_command()
+        } else {
+            attempt.command()
+        });
+        let guard = GuardRun::serve(guard.clone(), attempt, stop.clone());
+        if managed_idle {
+            let state = plan.state.clone();
+            Arc::new(guard.with_managed_activity(move || {
+                state.upgrade().is_none_or(|state| state.mcp_background_busy())
+            }))
+        } else {
+            Arc::new(guard)
+        }
     });
     let (app, stop_for_output, status) = (app.clone(), stop.clone(), status.clone());
     let relay_scope = is_relay.then(|| (plan.state.clone(), plan.link.clone()));
@@ -1263,6 +1299,7 @@ fn attach_traffic_relay(
     rule: &mut ForwardRule,
     stop: &Arc<AtomicBool>,
     status: &SharedStatus,
+    managed_idle: bool,
 ) -> Option<Relay> {
     #[derive(Clone, serde::Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -1279,7 +1316,7 @@ fn attach_traffic_relay(
     let target = (rule.target_host.clone(), rule.target_port);
     // This runs on the SSH supervisor thread. Bind before spawning ssh so the
     // reverse forward never points at an unreserved port.
-    let result = tauri::async_runtime::block_on(Relay::start(target, move |delta: ByteDelta| {
+    let result = tauri::async_runtime::block_on(Relay::start(target, managed_idle, move |delta: ByteDelta| {
         if stop.load(Ordering::SeqCst)
             || status.lock().unwrap_or_else(|p| p.into_inner()).state != TunnelState::Up
         {

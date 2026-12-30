@@ -97,8 +97,12 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
   // 🔴 返回 Promise：「全部恢复」靠它 await 出串行，`void` 掉就变成并发。
   const reconnectSession = useCallback((s: SshSessionRef) => {
     setFileConn(null);
-    return ssh.connect(s.conn, { intoTab: s.tabId, forSplit: !!s.splitOnly, ...(s.tmuxSession && { startup: { tmuxSession: s.tmuxSession } }) });
-  }, [ssh]);
+    const managed = s.conn.username === "pilot" && s.conn.wake?.wake_auth === "sshsig-v1"
+      && /^https:\/\/[^.]+\.lambda-url\.[a-z0-9-]+\.on\.aws(?:\/|$)/.test(s.conn.wake.wake_base_url);
+    const directory = managed ? cwdBySession[s.sessionId] : null;
+    const startup = s.tmuxSession ? { tmuxSession: s.tmuxSession } : directory ? { directory } : undefined;
+    return ssh.connect(s.conn, { intoTab: s.tabId, forSplit: !!s.splitOnly, startup });
+  }, [ssh, cwdBySession]);
   const closeFiles = () => { files.reset(); setFileConn(null); setFilePath(null); };
   const openFiles = (conn: SshConnection, directory: string) => { files.reset(); setFileConn(conn); setFilePath(directory); };
   const bench = useSshWorkbench({ ssh, split: splitCtl, files, connections, active: activeSession, cwd: cwdBySession, activate: openSession, setFocusedTabId: workspace.setFocusedTabId, closeFiles, openFiles, request: enabled ? openRequest : null });

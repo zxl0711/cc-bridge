@@ -56,6 +56,13 @@ impl GuardAttempt {
         remote_command("serve", &serde_json::to_value(self).unwrap())
     }
 
+    pub fn managed_idle_command(&self) -> String {
+        format!(
+            "exec {}",
+            remote_command("serve-idle", &serde_json::to_value(self).unwrap())
+        )
+    }
+
     pub fn accepts(&self, receipt: &GuardReceipt) -> bool {
         receipt.valid()
             && receipt.owner == self.owner
@@ -66,6 +73,14 @@ impl GuardAttempt {
     pub fn heartbeat(&self) -> Vec<u8> {
         let enter = if cfg!(windows) { '\r' } else { '\n' };
         format!("CCB_TUNNEL_PING {}{enter}", self.nonce).into_bytes()
+    }
+
+    pub fn idle_heartbeat(&self, busy: bool) -> Vec<u8> {
+        let mut frame = self.heartbeat();
+        let end = frame.pop().expect("heartbeat ends in a line delimiter");
+        frame.extend_from_slice(if busy { b" busy" } else { b" idle" });
+        frame.push(end);
+        frame
     }
 }
 

@@ -192,6 +192,13 @@ const SSH_STARTUP_READY: &str = "\x1b]7502;ccb-ready\x07";
 const SIGNAL_SSH_READY: &str = "printf '\\033]7502;ccb-ready\\007'; ";
 
 fn terminal_startup_command(startup: &SshTerminalStartup) -> Result<Option<String>, String> {
+    terminal_command(startup, false)
+}
+
+fn terminal_command(
+    startup: &SshTerminalStartup,
+    managed_idle: bool,
+) -> Result<Option<String>, String> {
     let directory = startup.directory.as_deref();
     if directory.is_some_and(|path| !path.starts_with('/') || path.chars().any(char::is_control)) {
         return Err("工作目录必须是有效的远端绝对路径".into());
@@ -225,10 +232,15 @@ fn terminal_startup_command(startup: &SshTerminalStartup) -> Result<Option<Strin
         };
         return Ok(Some(format!("sh -c {}", shell_quote(&format!("{cd}command -v tmux >/dev/null || {{ printf '%s\\n' '远端未安装 tmux'; exit 41; }}; {action}")))));
     }
+    let managed = if managed_idle {
+        "if [ -r /usr/local/lib/cc-bridge/managed_idle.py ] && [ -S /run/cc-bridge-idle/sessions.sock ]; then exec /usr/bin/python3 -I /usr/local/lib/cc-bridge/managed_idle.py terminal; fi; "
+    } else {
+        ""
+    };
     Ok(Some(format!(
         "sh -c {}",
         shell_quote(&format!(
-            "{cd}{SIGNAL_SSH_READY}exec \"${{SHELL:-/bin/sh}}\" -i"
+            "{cd}{SIGNAL_SSH_READY}{managed}exec \"${{SHELL:-/bin/sh}}\" -i"
         ))
     )))
 }
@@ -2036,14 +2048,26 @@ pub async fn ssh_connect(
     if login.is_some() && args.startup.is_some() {
         return Err("登录会话不能同时启动其他终端命令".into());
     }
-    let startup = match login {
-        Some(mode) => Some(mode.command()),
-        None => args
+    let managed_idle = login.is_none()
+        && link.pin.is_some()
+        && conn.uses_managed_ec2_idle()
+        && args
             .startup
             .as_ref()
-            .map(terminal_startup_command)
-            .transpose()?
-            .flatten(),
+            .is_none_or(|startup| startup.tmux_session.is_none());
+    let startup = match (login, args.startup.as_ref(), managed_idle) {
+        (Some(mode), _, _) => Some(mode.command()),
+        (None, Some(startup), true) => terminal_command(startup, true)?,
+        (None, Some(startup), false) => terminal_startup_command(startup)?,
+        (None, None, true) => terminal_command(
+            &SshTerminalStartup {
+                directory: None,
+                tmux_session: None,
+                create_tmux: None,
+            },
+            true,
+        )?,
+        (None, None, false) => None,
     };
 
     // 4) 凭据解析：密码 / 密码短语（仅此刻在内存出现明文，用过即丢）。
@@ -2052,6 +2076,19 @@ pub async fn ssh_connect(
     let preheat_secrets = (args.password.clone(), args.passphrase.clone());
     let auto_creds =
         resolve_connect_secrets(&link, &state.data_dir, args.password, args.passphrase)?;
+
+    // Keep the saved MCP route available to an interactive managed terminal.
+    let mcp_lease = if managed_idle && args.wake {
+        match super::ssh_tunnel_cmds::restore_chat_tunnel(&app, state.inner(), &link).await {
+            Ok(lease) => lease,
+            Err(_) => {
+                log::warn!("Could not restore the managed terminal's MCP tunnel");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // 5) 开 PTY 跑 ssh。
     let pty_system = native_pty_system();
@@ -2076,6 +2113,19 @@ pub async fn ssh_connect(
     }
     if let Some(mode) = login {
         for a in mode.ssh_options() { cmd.arg(a); }
+    }
+    if managed_idle {
+        // The server verifies one managed terminal per SSH transport.
+        for option in [
+            "ControlMaster=no",
+            "ControlPath=none",
+            "ClearAllForwardings=yes",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+        ] {
+            cmd.arg("-o");
+            cmd.arg(option);
+        }
     }
     if startup.is_some() {
         cmd.arg("-tt");
@@ -2218,6 +2268,7 @@ pub async fn ssh_connect(
     let app_state = state.inner().clone();
     let sid = session_id.clone();
     std::thread::spawn(move || {
+        let _mcp_lease = mcp_lease;
         let mut buf = [0u8; 4096];
         let mut creds = auto_creds;
         let mut diagnostic = String::new();

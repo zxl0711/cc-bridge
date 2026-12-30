@@ -1362,11 +1362,22 @@ impl CcSessions {
         }
     }
 
-    pub(crate) fn reap_idle_remote(&self, connection_busy: impl Fn(&str) -> bool) {
+    pub(crate) fn reap_idle_remote(
+        &self,
+        connection_busy: impl Fn(&str) -> bool,
+        managed_ec2: impl Fn(&str) -> bool,
+        transfers_active: impl Fn() -> bool,
+    ) {
         const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
         let sessions: Vec<_> = self.map.iter().map(|entry| entry.value().clone()).collect();
         for session in sessions {
-            session.reap_idle_remote(Instant::now(), IDLE_TIMEOUT, &connection_busy);
+            if managed_ec2(&session.shared.facts().connection_id) {
+                // Release an idle chat promptly so the host can own the shutdown clock.
+                // The managed terminal and MCP tunnel have independent activity checks.
+                session.reap_idle_remote(Instant::now(), Duration::ZERO, &|_| transfers_active());
+            } else {
+                session.reap_idle_remote(Instant::now(), IDLE_TIMEOUT, &connection_busy);
+            }
         }
     }
 

@@ -76,6 +76,27 @@ pub struct SshConnection {
     pub forward_auto: ForwardAuto,
 }
 
+impl SshConnection {
+    pub(crate) fn uses_managed_ec2_idle(&self) -> bool {
+        self.username == "pilot"
+            && self.wake.as_ref().is_some_and(|wake| {
+                wake.wake_auth == crate::wake::AuthKind::SshSig
+                    && url::Url::parse(&wake.wake_base_url).is_ok_and(|url| {
+                        url.scheme() == "https"
+                            && url.host_str().is_some_and(|host| {
+                                host.split_once(".lambda-url.").is_some_and(|(id, suffix)| {
+                                    !id.is_empty()
+                                        && !id.contains('.')
+                                        && suffix.strip_suffix(".on.aws").is_some_and(|region| {
+                                            !region.is_empty() && !region.contains('.')
+                                        })
+                                })
+                            })
+                    })
+            })
+    }
+}
+
 /// 端口转发的自动开启时机，从最被动到最主动。`ask` / `connect` 是前端在用户主动连接终端时的行为，
 /// 后端只在应用启动时认 `launch`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

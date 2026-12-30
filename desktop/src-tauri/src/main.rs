@@ -1145,11 +1145,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // D2 修复：后台周期性回收空闲路径锁，避免 path_locks 随运行时间无界增长。
             // G1 修复：套 spawn_supervised，panic 后自愈重启而非永久静默停止。
             {
+                let idle_state = app_state.clone();
+                let idle_app = app.handle().clone();
+                spawn_supervised("remote workspace activity", move || {
+                    let gc_state = idle_state.clone();
+                    let gc_app = idle_app.clone();
+                    Box::pin(async move {
+                        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            ticker.tick().await;
+                            let remote_state = gc_state.clone();
+                            if let Err(error) = tokio::task::spawn_blocking(move || {
+                                remote_state.gc_remote_claude();
+                            })
+                            .await
+                            {
+                                log::warn!("回收闲置远程 Claude 会话失败：{error}");
+                            }
+                            commands::gc_chat_tunnels(&gc_app, &gc_state).await;
+                        }
+                    })
+                });
+
                 let gc_state = app_state.clone();
-                let gc_app = app.handle().clone();
                 spawn_supervised("path_locks/cwd_sessions GC", move || {
                     let gc_state = gc_state.clone();
-                    let gc_app = gc_app.clone();
                     Box::pin(async move {
                         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
                         loop {
@@ -1160,15 +1181,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // D 方案：russh 长连接的兜底回收（主要释放是显式 drop）。
                             // 本就在 async 块里，直接 await，不必再套一层 spawn。
                             commands::gc_russh_sessions(&gc_state).await;
-                            let remote_state = gc_state.clone();
-                            if let Err(error) = tokio::task::spawn_blocking(move || {
-                                remote_state.gc_remote_claude();
-                            })
-                            .await
-                            {
-                                log::warn!("回收闲置远程 Claude 会话失败：{error}");
-                            }
-                            commands::gc_chat_tunnels(&gc_app, &gc_state).await;
                             // 手机已配对设备：全部令牌都过了 7 天的随手清掉，列表才不会越攒越长。
                             // try_lock：这一刻有人正好在读写设备表就跳过，下一轮再来。
                             if let Ok(conn) = gc_state.db.try_lock() {

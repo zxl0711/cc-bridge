@@ -40,6 +40,7 @@ pub(super) struct GuardRun {
     mode: GuardMode,
     stop: Arc<AtomicBool>,
     progress: Mutex<GuardProgress>,
+    managed_activity: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(test)]
     heartbeat_count: std::sync::atomic::AtomicUsize,
 }
@@ -47,6 +48,11 @@ pub(super) struct GuardRun {
 impl GuardRun {
     pub fn serve(guard: Arc<ManagedGuard>, attempt: GuardAttempt, stop: Arc<AtomicBool>) -> Self {
         Self::new(GuardMode::Serve { guard, attempt }, stop)
+    }
+
+    pub fn with_managed_activity(mut self, busy: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.managed_activity = Some(Box::new(busy));
+        self
     }
 
     pub fn reclaim(nonce: String, stop: Arc<AtomicBool>) -> Self {
@@ -58,6 +64,7 @@ impl GuardRun {
             mode,
             stop,
             progress: Mutex::new(GuardProgress::default()),
+            managed_activity: None,
             #[cfg(test)]
             heartbeat_count: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -219,7 +226,11 @@ impl GuardRun {
         {
             return Ok(());
         }
-        writer.write_all(&attempt.heartbeat())?;
+        let frame = self.managed_activity.as_ref().map_or_else(
+            || attempt.heartbeat(),
+            |busy| attempt.idle_heartbeat(busy()),
+        );
+        writer.write_all(&frame)?;
         writer.flush()?;
         progress.last_heartbeat = Some(now);
         #[cfg(test)]

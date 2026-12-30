@@ -72,8 +72,25 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
             state.clone(),
             auth_middleware,
         ))
+        .layer(axum::middleware::from_fn(managed_connection_close))
         .layer(tower::limit::ConcurrencyLimitLayer::new(256)) // E-P0-4: 防止无界并发耗尽 tokio 工作线程
         .with_state(state)
+}
+
+// Finish ordinary HTTP responses before closing managed reverse MCP sockets.
+async fn managed_connection_close(req: Request<Body>, next: Next) -> Response<Body> {
+    let managed_http = req.version() == axum::http::Version::HTTP_11
+        && req.uri().path() != "/mcp/sse"
+        && req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| crate::tunnel_traffic::managed_http_peer(peer.0));
+    let mut response = next.run(req).await;
+    if managed_http {
+        response.headers_mut().insert(
+            axum::http::header::CONNECTION,
+            axum::http::HeaderValue::from_static("close"),
+        );
+    }
+    response
 }
 
 /// 把 `RequestBodyLimitLayer` 的 413 改写成 **JSON-RPC 错误**。

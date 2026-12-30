@@ -11,7 +11,12 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      windows_only:
+        description: Build only the portable Windows acceptance app
+        type: boolean
+        default: false
 
 # 共享编译缓存：sccache 把每个 crate 的编译对象按 hash 存到 GitHub Actions Cache，
 # 跨发版 / 跨 PR 命中（依赖不变时基本秒级）；第一次或改了大段 Rust 仍要全编。
@@ -153,6 +158,7 @@ jobs:
   # 不占发版关键路径。此前 tag 时被 `if` 跳过、改由 build-windows 内部补跑一遍
   # `npm run check`，等于把同一条检查塞进关键路径里。
   frontend:
+    if: ${{ !inputs.windows_only }}
     name: Frontend (tsc + vitest + build)
     runs-on: ubuntu-latest
     steps:
@@ -195,6 +201,7 @@ jobs:
 
   # 远端恢复与配置脚本只使用本地模拟，不访问用户保存的 SSH 服务器。
   python-remote:
+    if: ${{ !inputs.windows_only }}
     name: Remote scripts (Python)
     runs-on: ubuntu-latest
     steps:
@@ -215,6 +222,7 @@ jobs:
   # 就落在关键路径上（release 编译是 debug 的两倍）。发布前是否全绿由 publish 的
   # `needs` 保证，不靠「测试在哪个 job 里跑」。
   test:
+    if: ${{ !inputs.windows_only }}
     name: Rust test suite (Windows)
     runs-on: windows-latest
     steps:
@@ -269,6 +277,7 @@ jobs:
   # 现在它与 build 并行（约 12 分钟，冷启动时不超过 build 的关键路径），发布前由
   # publish 的 `needs` 卡住。
   check-macos:
+    if: ${{ !inputs.windows_only }}
     name: Rust check + test (macOS)
     # Explicit standard runner: macos-latest repeatedly cancelled before startup
     # on this fork; macos-15 also passes server CI.
@@ -494,7 +503,7 @@ jobs:
   # 手动跑：gh workflow run build.yml --ref main
   smoke-macos:
     name: macOS GUI/打包/分发烟测（按需触发）
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && !inputs.windows_only
     runs-on: macos-latest
     timeout-minutes: 60
     permissions:

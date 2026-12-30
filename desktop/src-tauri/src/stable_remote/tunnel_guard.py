@@ -86,7 +86,7 @@ def matches_guard(receipt):
         if not matches_session(find_session(receipt["guardPid"]), receipt):
             return False
         args = read_command_line(receipt["guardPid"])
-        if len(args) < 2 or args[-2] != "serve":
+        if len(args) < 2 or args[-2] not in ("serve", "serve-idle"):
             return False
         payload = json.loads(base64.b64decode(args[-1], validate=True))
         return (valid_payload(payload) and all(payload[key] == receipt[key]
@@ -128,8 +128,10 @@ def reclaim(receipt):
 
 
 class HeartbeatFrames:
-    def __init__(self, nonce):
+    def __init__(self, nonce, managed=False):
         self.expected = ("CCB_TUNNEL_PING " + nonce).encode("ascii")
+        self.managed = managed
+        self.background = None
         self.pending = bytearray()
         self.discarding = False
         self.invalid = False
@@ -140,6 +142,11 @@ class HeartbeatFrames:
         for byte in chunk.replace(b"\r", b"\n"):
             if byte == 10:
                 valid = not self.discarding and self.pending == self.expected
+                if self.managed and not self.discarding:
+                    if self.pending == self.expected + b" busy":
+                        valid, self.background = True, b"+"
+                    elif self.pending == self.expected + b" idle":
+                        valid, self.background = True, b"-"
                 matched |= valid
                 if valid:
                     self.empty_lines = 0
@@ -159,8 +166,9 @@ class HeartbeatFrames:
         return matched
 
 
-def watchdog(input_fd, nonce):
-    frames = HeartbeatFrames(nonce)
+def watchdog(input_fd, nonce, idle_peer=None):
+    frames = HeartbeatFrames(nonce, managed=sys.argv[1:2] == ["serve-idle"])
+    previous = None
     deadline = time.monotonic() + LEASE_SECONDS
     while True:
         remaining = deadline - time.monotonic()
@@ -177,6 +185,13 @@ def watchdog(input_fd, nonce):
             return "invalid"
         if matched:
             deadline = time.monotonic() + LEASE_SECONDS
+            if idle_peer is not None and frames.background not in (None, previous):
+                try:
+                    idle_peer.sendall(frames.background)
+                    previous = frames.background
+                except OSError:
+                    idle_peer.close()
+                    idle_peer = None
 
 
 def frame(name, value):
@@ -185,7 +200,7 @@ def frame(name, value):
     sys.stdout.flush()
 
 
-def serve(payload):
+def serve(payload, idle_peer=None):
     if not valid_payload(payload):
         raise ValueError("Invalid tunnel identity")
     helper = read_process(os.getpid())
@@ -203,7 +218,7 @@ def serve(payload):
             tty.setraw(sys.stdin.fileno())
         frame("GUARD_READY", receipt)
         try:
-            watchdog(sys.stdin.fileno(), payload["nonce"])
+            watchdog(sys.stdin.fileno(), payload["nonce"], idle_peer)
         finally:
             # Leaving the command channel alone does not release an SSH remote listener.
             terminate_handle(fd)
@@ -219,8 +234,23 @@ def main():
                 or not hasattr(signal, "pidfd_send_signal")):
             frame("GUARD_ERROR", {"nonce": nonce, "code": "unsupported"})
             return 1
-        if sys.argv[1] == "serve":
-            serve(payload)
+        if sys.argv[1] in ("serve", "serve-idle"):
+            idle_peer = None
+            if sys.argv[1] == "serve-idle" and valid_payload(payload):
+                try:
+                    import importlib.util
+                    path = "/usr/local/lib/cc-bridge/managed_idle.py"
+                    spec = importlib.util.spec_from_file_location("cc_bridge_managed_idle", path)
+                    idle = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(idle)
+                    idle_peer = idle.register(f"mcp {payload['port']}\n")
+                except (OSError, ImportError):
+                    pass  # An older host uses the ordinary guarded tunnel.
+            try:
+                serve(payload, idle_peer)
+            finally:
+                if idle_peer is not None:
+                    idle_peer.close()
         elif sys.argv[1] == "reclaim" and valid_uuid(nonce):
             result = reclaim(payload["receipt"])
             frame("RECLAIM_RESULT", {"nonce": nonce, "result": result})
