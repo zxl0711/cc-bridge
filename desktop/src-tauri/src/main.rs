@@ -1136,8 +1136,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // G1 修复：套 spawn_supervised，panic 后自愈重启而非永久静默停止。
             {
                 let gc_state = app_state.clone();
+                let gc_app = app.handle().clone();
                 spawn_supervised("path_locks/cwd_sessions GC", move || {
                     let gc_state = gc_state.clone();
+                    let gc_app = gc_app.clone();
                     Box::pin(async move {
                         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
                         loop {
@@ -1156,6 +1158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             {
                                 log::warn!("回收闲置远程 Claude 会话失败：{error}");
                             }
+                            commands::gc_chat_tunnels(&gc_app, &gc_state).await;
                             // 手机已配对设备：全部令牌都过了 7 天的随手清掉，列表才不会越攒越长。
                             // try_lock：这一刻有人正好在读写设备表就跳过，下一轮再来。
                             if let Ok(conn) = gc_state.db.try_lock() {

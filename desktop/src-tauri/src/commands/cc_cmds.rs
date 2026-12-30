@@ -20,7 +20,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
-use super::ssh_cmds::ssh_link_args;
+use super::ssh_cmds::{resolve_link, ssh_base_args, ssh_link_args};
 use crate::cc_session::channel::{self, LaunchSpec};
 use crate::cc_session::manager::{self, Launch, SnapshotDto, TauriSink};
 use crate::cc_session::proto::CcEvent;
@@ -367,7 +367,7 @@ pub async fn cc_start(
         ..spec
     };
 
-    let (launch, path_hint) = match conn_id.as_deref() {
+    let (launch, path_hint, tunnel_lease) = match conn_id.as_deref() {
         None => {
             let path_hint = path_hint.unwrap_or_else(|| "claude".to_string());
             let (program, args) = channel::local_command(&path_hint, &spec)?;
@@ -381,14 +381,18 @@ pub async fn cc_start(
             (
                 manager::local_launch(&program.to_string_lossy(), args, dir.as_deref()),
                 path_hint,
+                None,
             )
         }
         Some(id) => {
             if !state.config.read().await.ssh_enabled {
                 return Err("SSH 终端未启用，无法在远端运行".into());
             }
-            let (ssh_args, destination) =
-                ssh_link_args(state.inner(), id, crate::wake::Intent::Connect).await?;
+            let link = resolve_link(state.inner(), id, crate::wake::Intent::Connect, None).await?;
+            let tunnel_lease =
+                super::ssh_tunnel_cmds::restore_chat_tunnel(&app, state.inner(), &link).await?;
+            let ssh_args = ssh_base_args(&link, "-p");
+            let destination = format!("{}@{}", link.conn.username, link.conn.host);
             let path_hint = remote_claude_path(path_hint, &ssh_args, &destination).await?;
             let (program, args) =
                 channel::remote_command(&ssh_args, &destination, &path_hint, &spec)?;
@@ -401,6 +405,7 @@ pub async fn cc_start(
                     cwd: None,
                 },
                 path_hint,
+                tunnel_lease,
             )
         }
     };
@@ -413,7 +418,11 @@ pub async fn cc_start(
         model: spec.model.clone(),
         permission_mode: spec.permission_mode.clone(),
     });
-    let sink = Arc::new(TauriSink::new(app.clone(), Arc::clone(cc.shared())));
+    let sink = Arc::new(TauriSink::new(
+        app.clone(),
+        Arc::clone(cc.shared()),
+        tunnel_lease,
+    ));
     cc.start(launch, sink)?;
 
     // 🔴 先送进 stdin、成功才记账。反过来（先记再发）的话，send 失败（进程正在退）

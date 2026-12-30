@@ -540,14 +540,16 @@ pub struct TauriSink {
     shared: Arc<Shared>,
     /// 单调递增的事件序号，只用于日志排查「前端收到几条、丢没丢」。
     seen: AtomicU64,
+    _tunnel_lease: Option<Arc<()>>,
 }
 
 impl TauriSink {
-    pub fn new(app: AppHandle, shared: Arc<Shared>) -> Self {
+    pub fn new(app: AppHandle, shared: Arc<Shared>, tunnel_lease: Option<Arc<()>>) -> Self {
         Self {
             app,
             shared,
             seen: AtomicU64::new(0),
+            _tunnel_lease: tunnel_lease,
         }
     }
 

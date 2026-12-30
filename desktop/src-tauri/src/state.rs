@@ -82,6 +82,8 @@ pub struct SshTunnel {
     /// 托管隧道的远端监听身份（恢复凭据）。只有正常停止时才用它清凭据，
     /// 见 [`SshTunnel::release_receipt`]。
     pub(crate) guard: Option<Arc<crate::ssh_tunnel_guard::ManagedGuard>>,
+    // An on-demand tunnel lives as long as at least one remote chat holds this lease.
+    pub(crate) chat_lease: StdMutex<Option<Arc<()>>>,
 }
 
 impl SshTunnel {
@@ -641,12 +643,15 @@ impl AppState {
 
     /// Release idle chat transports while preserving open terminals and file transfers.
     pub fn gc_remote_claude(&self) {
-        self.cc.reap_idle_remote(|connection_id| {
-            !self.ssh_transfers.is_empty()
-                || self.ssh_sessions.iter().any(|terminal| {
-                    terminal.connection_id == connection_id && terminal.exited.is_none()
-                })
-        });
+        self.cc
+            .reap_idle_remote(|connection_id| self.remote_tools_busy(connection_id));
+    }
+
+    pub(crate) fn remote_tools_busy(&self, connection_id: &str) -> bool {
+        !self.ssh_transfers.is_empty()
+            || self.ssh_sessions.iter().any(|terminal| {
+                terminal.connection_id == connection_id && terminal.exited.is_none()
+            })
     }
 
     /// 关掉某个连接的 helper（连接被删 / helper 坏了时调）。
@@ -1149,6 +1154,7 @@ mod tests {
             thread: StdMutex::new(None),
             restart: None,
             guard: Some(guard),
+            chat_lease: StdMutex::new(None),
         }
     }
 
