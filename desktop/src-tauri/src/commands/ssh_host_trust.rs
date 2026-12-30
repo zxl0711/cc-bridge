@@ -8,7 +8,7 @@ use russh::keys::{
 };
 use tokio::process::Command;
 
-use super::super::ssh_cmds::{find_ssh, ssh_base_args, SshLink};
+use super::super::ssh_cmds::{detect_ssh_async, ssh_base_args, SshLink};
 
 pub(super) const ERROR_PREFIX: &str = "SSH 主机校验";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -87,7 +87,7 @@ impl HostTrust {
                 algorithms: vec!["ssh-ed25519".into()], pin: Some(pin.clone()),
             });
         }
-        let ssh = find_ssh().ok_or_else(|| failed("请安装系统 OpenSSH 后再使用文件面板"))?;
+        let ssh = detect_ssh_async().await.map_err(|reason| failed(&reason))?;
         let keygen = ssh.with_file_name(if cfg!(windows) {
             "ssh-keygen.exe"
         } else {
@@ -356,7 +356,9 @@ mod tests {
 
     #[tokio::test]
     async fn delegates_hashed_and_nonstandard_port_lookup_to_openssh() {
-        let Some(ssh) = find_ssh() else { return };
+        let Ok(ssh) = detect_ssh_async().await else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("known hosts");
         std::fs::write(&file, format!("[server.example]:2222 {KEY}\n")).unwrap();

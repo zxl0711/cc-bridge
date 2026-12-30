@@ -42,15 +42,11 @@ export function SshMissingCard({
       <div className="max-w-lg rounded-xl border border-amber-500/30 bg-amber-500/10 p-6">
         <div className="flex items-center gap-2 text-amber-700 dark:text-amber-300">
           <Icon name="alertTriangle" size={18} />
-          <h3 className="text-base font-semibold">未检测到 OpenSSH 客户端</h3>
+          <h3 className="text-base font-semibold">OpenSSH 暂不可用</h3>
         </div>
         <p className="mt-3 text-sm text-muted-foreground">
-          当前系统没有可用的 <code className="rounded bg-muted px-1">ssh</code>，
-          无法建立终端连接。请按以下方式启用后重试：
+          {check.installHint || "无法启动 OpenSSH，请重新检测。"}
         </p>
-        <pre className="mt-3 overflow-x-auto rounded-md bg-black/80 p-3 text-xs text-green-300">
-          {check.installHint}
-        </pre>
         <div className="mt-4 flex justify-end gap-2">
           <Button variant="outline" onClick={onDismiss}>
             关闭

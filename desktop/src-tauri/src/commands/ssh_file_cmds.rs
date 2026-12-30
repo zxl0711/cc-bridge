@@ -55,7 +55,7 @@ use crate::ssh_proxy::PendingCreds;
 use crate::state::AppState;
 
 use super::ssh_cmds::{
-    fetch_link, find_scp, find_ssh, resolve_link_secrets, run_scp, run_via_helper, shell_quote,
+    detect_ssh, fetch_link, find_scp, resolve_link_secrets, run_scp, run_via_helper, shell_quote,
     spawn_capture_off_runtime, ssh_base_args, ScpJob, SshLink, TransferHooks, PART_SUFFIX,
 };
 
@@ -182,7 +182,7 @@ pub async fn ssh_file_read(
         return Err("SSH 终端未启用".into());
     }
     let link = fetch_link(&state, &connection_id).await?;
-    let ssh_path = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let ssh_path = detect_ssh()?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     // D 方案： russh 长连接优先。**同时修掉 P0-2**：旧路径 `read_script` 恒定只读
     // 前 256 KB 却把 `truncated` 留到 >2 MB 才置位，导致 256KB–2MB 的文件
@@ -235,7 +235,7 @@ pub async fn ssh_file_viewer(
         return Err("SSH 终端未启用".into());
     }
     let link = fetch_link(&state, &connection_id).await?;
-    let ssh_path = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let ssh_path = detect_ssh()?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     // 一条命令拿三条：分开跑三次就是三次往返，而它们是同一份身份。
     // `id -u` / `id -G` 不带 `-r` 即**有效** uid 与有效组集，正是权限检查用的那份。
@@ -491,7 +491,7 @@ pub async fn ssh_file_write(
         return Err("SSH 终端未启用".into());
     }
     let link = fetch_link(&state, &connection_id).await?;
-    let ssh_path = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let ssh_path = detect_ssh()?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     // D 方案： russh 长连接优先（乐观锁 + 临时文件 + 服务端原子 rename 语义对齐）。
     // 放在编码之前：russh 成功时就省掉一次 base64（最大 2MB）。
@@ -1046,7 +1046,7 @@ pub async fn ssh_file_open_external(
         return Err("SSH 终端未启用".into());
     }
     let link = fetch_link(&state, &connection_id).await?;
-    let _ = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let _ = detect_ssh()?;
     let scp_path =
         find_scp().ok_or_else(|| "未检测到系统 scp 客户端（OpenSSH 客户端缺失）".to_string())?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
@@ -1154,7 +1154,7 @@ pub async fn ssh_file_upload_edited(
         return Err("SSH 终端未启用".into());
     }
     let link = fetch_link(&state, &connection_id).await?;
-    let ssh_path = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let ssh_path = detect_ssh()?;
     let scp_path =
         find_scp().ok_or_else(|| "未检测到系统 scp 客户端（OpenSSH 客户端缺失）".to_string())?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
@@ -1264,7 +1264,7 @@ async fn remote_mtime(
     creds: &PendingCreds,
     path: &str,
 ) -> Result<i64, String> {
-    let ssh_path = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let ssh_path = detect_ssh()?;
     let cmd = format!(
         "stat -c %Y {p} 2>/dev/null || stat -f %m {p} 2>/dev/null",
         p = shell_quote(path)

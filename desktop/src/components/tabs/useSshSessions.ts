@@ -144,7 +144,7 @@ export function useSshSessions() {
         // 前台可见的连接成功提示（注意：进程起来不等于认证成功，
         // 宽限期内失败会由 ssh_connect_failed 补一条带原因的错误提示）。
         if (opts?.startup?.tmuxSession) toast(`正在连接远端会话 ${opts.startup.tmuxSession}`, "info");
-        else toast(`SSH 已连接 ${conn.username}@${conn.host}:${conn.port}`, "success");
+        else toast(conn.wake ? `正在连接 ${conn.name || conn.wake.workspace_id}` : `SSH 已连接 ${conn.username}@${conn.host}:${conn.port}`, "success");
         return createdTabId;
       } catch (e) {
         setConnectionErrors(prev => ({ ...prev, [conn.id]: String(e) }));

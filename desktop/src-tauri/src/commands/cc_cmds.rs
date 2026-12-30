@@ -175,9 +175,7 @@ pub async fn cc_probe(
 }
 
 async fn probe_remote(ssh_args: &[String], destination: &str) -> Result<CcProbe, String> {
-    let program = spawn::resolve_program("ssh")
-        .or_else(|_| spawn::resolve_program("ssh.exe"))
-        .map_err(|e| format!("未检测到系统 OpenSSH 客户端：{e}"))?;
+    let program = super::ssh_cmds::detect_ssh_async().await?;
     let target = destination.to_owned();
     let mut args = ssh_args.to_vec();
     args.push("--".into());

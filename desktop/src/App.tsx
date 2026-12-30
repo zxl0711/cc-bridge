@@ -416,6 +416,18 @@ function AppContent() {
     };
   }, [refetchStatus]);
 
+  // Wake resolution is event-driven. Refresh public connection views only, never edit the saved host.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const refresh = () => { if (!disposed) void queryClient.invalidateQueries({ queryKey: ["sshConnections"] }); };
+    void listen("ssh-wake-address-changed", refresh).then(stop => {
+      if (disposed) stop();
+      else { unlisten = stop; refresh(); }
+    }).catch(() => { if (!disposed) toast("无法订阅 SSH 地址变化，请重新打开客户端", "warning"); });
+    return () => { disposed = true; unlisten?.(); };
+  }, [queryClient]);
+
   // MCP 启停事件（后端在 start/stop/restart 时 emit，此前一直没人听）：即时刷新状态，
   // 不等下一个 5s 周期。5s 轮询保留 —— uptime 等实时字段仍靠它跳动（ConnectHero）。
   useEffect(() => {

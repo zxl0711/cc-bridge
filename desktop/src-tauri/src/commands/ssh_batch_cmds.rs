@@ -32,7 +32,7 @@ use crate::ssh_proxy::PendingCreds;
 use crate::state::AppState;
 
 use super::ssh_cmds::{
-    fetch_link, find_scp, find_ssh, is_unknown_option_err, register_transfer, rename_remote_cmd,
+    detect_ssh, fetch_link, find_scp, is_unknown_option_err, register_transfer, rename_remote_cmd,
     resolve_link_secrets, run_via_helper_blocking, scp_endpoint, shell_quote, spawn_capture,
     ssh_base_args, SshLink, TransferHooks, ERR_CANCELLED, ERR_TARGET_EXISTS,
 };
@@ -813,7 +813,7 @@ pub async fn ssh_sftp_put_many(
     );
 
     // ---- 回退：多源 scp（只传剩下的）----
-    let ssh_path = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let ssh_path = detect_ssh()?;
     let scp_path =
         find_scp().ok_or_else(|| "未检测到系统 scp 客户端（OpenSSH 客户端缺失）".to_string())?;
     let remaining = items.split_off(uploaded);

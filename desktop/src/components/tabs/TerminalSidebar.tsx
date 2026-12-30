@@ -1,3 +1,4 @@
+import { sshDisplay } from "../../lib/wakeWorkspace";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../ui/icon";
 import { Button } from "../ui/button";
@@ -84,7 +85,7 @@ export function TerminalSidebar({
     return connections.filter(
       (c) =>
         (c.name || "").toLowerCase().includes(k) ||
-        c.host.toLowerCase().includes(k) ||
+        sshDisplay(c).host.toLowerCase().includes(k) ||
         c.username.toLowerCase().includes(k),
     );
   }, [connections, query, showSearch]);
@@ -236,7 +237,7 @@ function CollapsedRail({
           <button
             key={c.id}
             type="button"
-            title={`${c.username}@${c.host}:${c.port}`}
+            title={sshDisplay(c).address}
             onClick={() => onPick(c)}
             className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-sm font-medium transition-[color,background-color,border-color,transform,box-shadow,opacity] hover:bg-muted ${
               isActive ? "bg-primary/15 text-primary" : ""

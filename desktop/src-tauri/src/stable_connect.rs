@@ -127,6 +127,12 @@ pub fn selected_saved(config: &BridgeConfig) -> Option<&StableSaved> {
 }
 
 pub fn fingerprint(config: &BridgeConfig, id: &str) -> String {
+    access_fingerprint(config, id, false)
+}
+
+// A Wake endpoint is resolved for each connection. Only the authenticated
+// workspace can replace its address. Plain SSH and jump hosts stay address-bound.
+fn access_fingerprint(config: &BridgeConfig, id: &str, legacy: bool) -> String {
     let connection = config.ssh_connections.iter().find(|c| c.id == id);
     let jump = connection.and_then(|c| {
         config
@@ -144,13 +150,20 @@ pub fn fingerprint(config: &BridgeConfig, id: &str) -> String {
             c.key_path.clone(),
         )
     };
+    let mut primary = connection.map(identity);
+    if !legacy && connection.is_some_and(|c| c.wake.is_some()) {
+        if let Some((host, port, ..)) = &mut primary {
+            host.clear();
+            *port = 0;
+        }
+    }
     let mut data = serde_json::json!([
         config.token,
         config.host,
         config.port,
         config.transport,
         config.remote_tls_enabled,
-        connection.map(identity),
+        primary,
         jump.map(identity),
         config.device_id
     ]);
@@ -162,6 +175,30 @@ pub fn fingerprint(config: &BridgeConfig, id: &str) -> String {
         }
     }
     format!("{:x}", Sha256::digest(data.to_string().as_bytes()))
+}
+
+/// Only migrate a record that still matches every input of the old algorithm.
+/// Never turn an unexplained mismatch into a trusted configuration.
+pub fn migrate_wake_fingerprints(config: &mut BridgeConfig) -> bool {
+    let mut changed = false;
+    for index in 0..config.stable_connect.connections.len() {
+        let saved = &config.stable_connect.connections[index];
+        let id = &saved.connection_id;
+        if !config
+            .ssh_connections
+            .iter()
+            .any(|c| c.id == *id && c.wake.is_some())
+        {
+            continue;
+        }
+        let current = fingerprint(config, id);
+        if saved.fingerprint != current && saved.fingerprint == access_fingerprint(config, id, true)
+        {
+            config.stable_connect.connections[index].fingerprint = current;
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn local_target(config: &BridgeConfig) -> String {
@@ -852,5 +889,95 @@ mod tests {
         let message = friendly_error("CCB_SETUP_TIMEOUT\n--- 输出 ---\n", "");
         assert!(message.contains("后台操作"));
         assert!(!message.contains("网络不通") && !message.contains("--- 输出 ---"));
+    }
+}
+
+#[cfg(test)]
+mod wake_identity_tests {
+    use super::*;
+    use crate::config::SshConnection;
+    use crate::wake::{AuthKind, WakeConfig};
+
+    fn workspace() -> BridgeConfig {
+        let conn = SshConnection {
+            id: "cloud".into(),
+            host: "192.0.2.1".into(),
+            port: 22,
+            auth_type: "key".into(),
+            key_path: "test-device".into(),
+            username: "pilot".into(),
+            wake: Some(WakeConfig {
+                workspace_id: "cloud".into(),
+                wake_base_url: "https://wake.example.org".into(),
+                host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f".into(),
+                wake_auth: AuthKind::SshSig,
+            }),
+            ..Default::default()
+        };
+        BridgeConfig {
+            ssh_connections: vec![conn],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wake_identity_ignores_only_dynamic_endpoint() {
+        let mut c = workspace();
+        let original = fingerprint(&c, "cloud");
+        c.ssh_connections[0].host = "192.0.2.99".into();
+        c.ssh_connections[0].port = 2222;
+        assert_eq!(fingerprint(&c, "cloud"), original);
+        for edit in [
+            (|s: &mut SshConnection| s.username.push('x')) as fn(&mut SshConnection),
+            |s| s.key_path.push('x'),
+            |s| s.wake.as_mut().unwrap().workspace_id.push('x'),
+            |s| s.wake.as_mut().unwrap().wake_base_url.push('x'),
+            |s| s.wake.as_mut().unwrap().host_key.push('x'),
+            |s| s.wake = None,
+        ] {
+            let mut changed = c.clone();
+            edit(&mut changed.ssh_connections[0]);
+            assert_ne!(fingerprint(&changed, "cloud"), original);
+        }
+        c.token.push('x');
+        assert_ne!(fingerprint(&c, "cloud"), original);
+        c.ssh_connections[0].wake = None;
+        let plain = fingerprint(&c, "cloud");
+        c.ssh_connections[0].host = "192.0.2.10".into();
+        assert_ne!(fingerprint(&c, "cloud"), plain);
+    }
+
+    #[test]
+    fn wake_migration_requires_an_exact_old_match() {
+        let mut c = workspace();
+        let old = access_fingerprint(&c, "cloud", true);
+        c.stable_connect.connections.push(StableSaved {
+            connection_id: "cloud".into(),
+            port: 17901,
+            scope: "user".into(),
+            project_path: String::new(),
+            multi_device: false,
+            enabled: true,
+            fingerprint: old.clone(),
+            token_fingerprint: String::new(),
+            target: None,
+            verified_at: None,
+        });
+        let mut stale = c.clone();
+        stale.ssh_connections[0].key_path.push('x');
+        assert!(!migrate_wake_fingerprints(&mut stale));
+        assert_eq!(stale.stable_connect.connections[0].fingerprint, old);
+        assert!(migrate_wake_fingerprints(&mut c));
+        assert!(!migrate_wake_fingerprints(&mut c));
+        c.ssh_connections[0].host = "192.0.2.55".into();
+        assert_eq!(
+            c.stable_connect.connections[0].fingerprint,
+            fingerprint(&c, "cloud")
+        );
+        c.port += 1;
+        assert_ne!(
+            c.stable_connect.connections[0].fingerprint,
+            fingerprint(&c, "cloud")
+        );
     }
 }

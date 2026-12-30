@@ -152,9 +152,7 @@ fn ssh_bash_script(
     destination: &str,
     script: &str,
 ) -> Result<(PathBuf, Vec<String>), String> {
-    let program = spawn::resolve_program("ssh")
-        .or_else(|_| spawn::resolve_program("ssh.exe"))
-        .map_err(|e| format!("未检测到系统 OpenSSH 客户端：{e}"))?;
+    let program = crate::commands::detect_ssh()?;
 
     let payload = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
     let mut args: Vec<String> = ssh_args.to_vec();
@@ -203,9 +201,7 @@ pub fn polish_remote(
     destination: &str,
     claude_path: &str,
 ) -> Result<(PathBuf, Vec<String>), String> {
-    let program = spawn::resolve_program("ssh")
-        .or_else(|_| spawn::resolve_program("ssh.exe"))
-        .map_err(|e| format!("未检测到系统 OpenSSH 客户端：{e}"))?;
+    let program = crate::commands::detect_ssh()?;
     let mut script = String::from("exec ");
     script.push_str(&shell_quote(claude_path));
     for arg in POLISH_ARGS {

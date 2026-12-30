@@ -1022,6 +1022,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 log::info!("已生成本机设备身份尾号：{}", bridge_config.device_id);
             }
 
+            // Persist while the original address is still available, before a user edits it.
+            if stable_connect::migrate_wake_fingerprints(&mut bridge_config) {
+                config::save_config_field(
+                    &db_conn,
+                    "stable_connect",
+                    &serde_json::to_value(&bridge_config.stable_connect)?,
+                )
+                .map_err(|e| std::io::Error::other(format!("更新 Wake 接入记录失败：{e}")))?;
+            }
+
             // 中转开关要在 config 被 move 进 AppState 之前取出来（下面冷启动用）。
             let bridge_config_relay_enabled = bridge_config.relay_enabled;
             let bridge_config_mobile_enabled = bridge_config.mobile_enabled;

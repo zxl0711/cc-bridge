@@ -1,3 +1,4 @@
+import { sshDisplay } from "../../lib/wakeWorkspace";
 import { useRef, useState } from "react";
 import { Icon } from "../ui/icon";
 import { useDismissOnOutside } from "../../hooks/useDismissOnOutside";
@@ -110,7 +111,7 @@ export function ConnectionListItem({
           }`}
         />
         {/* min-w-0 是 truncate 的前置条件：flex 子项默认 min-width:auto，缺了它 truncate 永不生效 */}
-        <span className="min-w-0 truncate text-sm font-medium">{conn.name || conn.host}</span>
+        <span className="min-w-0 truncate text-sm font-medium">{sshDisplay(conn).name}</span>
         {jumpName && (
           <span
             title={`经跳板机「${jumpName}」中转`}
@@ -125,7 +126,7 @@ export function ConnectionListItem({
       </div>
       <div className="mt-0.5 truncate pl-4 text-xs text-muted-foreground">
         {conn.authType === "key" ? "🔑 " : ""}
-        {conn.username}@{conn.host}:{conn.port}
+        {sshDisplay(conn).address}
       </div>
       {/* 操作行（critique P1-3 渐进披露）：常驻只留「连接/断开」+「文件」。
           原五键版需 px-1.5/gap-0.5 才塞进 250px；减到三键后恢复正常命中区。 */}

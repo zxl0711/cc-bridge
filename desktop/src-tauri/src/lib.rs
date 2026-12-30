@@ -63,6 +63,7 @@ mod tunnel_traffic;
 pub mod utf8_stream;
 /// 可选、与云厂商无关的 Wake v1 协议客户端。
 pub mod wake;
+mod wake_display;
 
 /// Wake SSH 主机公钥固定与 OpenSSH 严格配置。
 pub mod wake_ssh;

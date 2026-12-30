@@ -373,3 +373,37 @@ async fn ssh_groups_survive_a_stale_connection_save_and_do_not_restart_tunnels()
     assert_eq!(reloaded.ssh_groups, ["工作"]);
     assert!(reloaded.ssh_connections[0].group.is_empty());
 }
+
+#[tokio::test]
+async fn saving_only_the_wake_address_keeps_access_but_changing_workspace_stops_it() {
+    let mut connection = saved_connection();
+    connection.auth_type = "key".into();
+    connection.remember_password = false;
+    connection.encrypted_password.clear();
+    connection.key_path = "fixture-ed25519".into();
+    connection.wake = Some(crate::wake::WakeConfig {
+        workspace_id: "workspace".into(),
+        wake_base_url: "https://wake.example.org".into(),
+        host_key:
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+                .into(),
+        wake_auth: crate::wake::AuthKind::SshSig,
+    });
+    let fixture = SaveFixture::new(connection.clone());
+    let save = |connection| SshSaveArgs {
+        group: None,
+        connection,
+        password: None,
+        passphrase: None,
+    };
+    connection.host = "192.0.2.88".into();
+    save_ssh_connection(&fixture.state, save(connection.clone()))
+        .await
+        .unwrap();
+    fixture.assert_running();
+    connection.wake.as_mut().unwrap().workspace_id = "changed".into();
+    save_ssh_connection(&fixture.state, save(connection))
+        .await
+        .unwrap();
+    fixture.assert_stopped();
+}

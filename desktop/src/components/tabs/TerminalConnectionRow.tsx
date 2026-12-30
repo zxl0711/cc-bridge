@@ -1,3 +1,4 @@
+import { sshDisplay } from "../../lib/wakeWorkspace";
 import { useState, type ComponentProps } from "react";
 import { Icon } from "../ui/icon";
 import { Menu, MenuItem } from "../ui/Menu";
@@ -20,7 +21,7 @@ export function TerminalConnectionRow({ conn, jumpName, session, sessions = [], 
   const [expanded, setExpanded] = useState(false);
   const tunnel = useTunnelStatus(conn.id);
   const connected = !!session && !session.closedReason;
-  const name = conn.name || conn.host;
+  const { name, host, address, copy } = sshDisplay(conn);
   const reason = connectionError || (session?.closedReason && session.closedReason !== "restored" && session.closedReason !== "已手动断开" ? session.closedReason : "");
   const state = connecting ? "connecting" : liveCount ? "connected" : reason ? "failed" : "idle";
   const status = connecting ? "连接中" : liveCount ? "已连接" : reason ? "连接失败" : session?.closedReason === "restored" ? "待恢复" : session ? "已断开" : "未连接";
@@ -31,14 +32,15 @@ export function TerminalConnectionRow({ conn, jumpName, session, sessions = [], 
     return s.label || view.server ? `${view.main}${view.seq ? ` #${view.seq}` : ""}` : `终端 ${i + 1}`;
   };
   const copyAddress = async () => {
-    try { await navigator.clipboard.writeText(`${conn.username}@${conn.host}:${conn.port}`); toast("连接地址已复制", "success"); }
+    if (!copy) return;
+    try { await navigator.clipboard.writeText(copy); toast("连接地址已复制", "success"); }
     catch { toast("复制失败，请检查剪贴板权限", "error"); }
   };
   return <div className="terminal-connection-row" data-ssh-group-row={conn.id} data-active={isActive || undefined} data-status={state}>
     <button className="terminal-connection-pick" data-pane-source="server" data-pane-id={conn.id} disabled={connecting}
-      onClick={() => connected ? onActivate(session.sessionId) : onConnect(conn)} title={`${name} · ${conn.username}@${conn.host}:${conn.port} · 拖到终端边缘新开分屏`} aria-label={`${connected ? "切换到" : "连接"} ${name}`}>
+      onClick={() => connected ? onActivate(session.sessionId) : onConnect(conn)} title={`${name} · ${address} · 拖到终端边缘新开分屏`} aria-label={`${connected ? "切换到" : "连接"} ${name}`}>
       <span className="terminal-server-symbol"><Icon name={connecting ? "refresh" : "server"} size={23} className={connecting ? "animate-spin" : ""}/></span>
-      <span className="terminal-connection-text"><span className="terminal-connection-title"><strong>{name}</strong><span className="terminal-connection-state" role={connecting ? "status" : undefined}>{status}</span></span><small className="terminal-connection-host">{conn.host}{conn.port !== 22 ? `:${conn.port}` : ""}</small></span>
+      <span className="terminal-connection-text"><span className="terminal-connection-title"><strong>{name}</strong><span className="terminal-connection-state" role={connecting ? "status" : undefined}>{status}</span></span><small className="terminal-connection-host">{host}</small></span>
     </button>
     <div className="terminal-connection-user" title={conn.username}>{conn.username}</div>
     {jumpName && <small className="terminal-connection-jump">经 {jumpName}</small>}
@@ -52,7 +54,7 @@ export function TerminalConnectionRow({ conn, jumpName, session, sessions = [], 
           <MenuItem label={connected ? "另开终端" : "连接"} icon="plus" disabled={connecting} onClick={() => { if (connected) onNewTerminal(conn); else onConnect(conn); close(); }}/>
           {connected && <MenuItem label="文件管理" icon="folder" onClick={() => { onOpenFiles(conn); close(); }}/>}
           <MenuItem label="端口转发" icon="arrowRight" onClick={() => { setForwardPanelConnId(conn.id); close(); }}/>
-          <MenuItem label="复制连接地址" icon="copy" onClick={() => { void copyAddress(); close(); }}/>
+          <MenuItem label="复制连接地址" disabled={!copy} icon="copy" onClick={() => { void copyAddress(); close(); }}/>
           {onMoveToGroup && <MenuItem label="移动到分组" icon="folder" onClick={() => { close(); onMoveToGroup(conn); }}/>}
           <MenuItem label="编辑连接" icon="settings" onClick={() => { onEdit(conn); close(); }}/>
           {connected && <MenuItem label="断开当前会话" icon="power" onClick={() => { onDisconnect(session.sessionId); close(); }}/>}

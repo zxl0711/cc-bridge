@@ -1,3 +1,4 @@
+import { sshDisplay } from "../../lib/wakeWorkspace";
 import { Icon } from "../ui/icon";
 import { Button } from "../ui/button";
 import type { SshConnection } from "../../lib/types";
@@ -41,9 +42,7 @@ export function TerminalEmptyState({
             </div>
             <div className="terminal-picker-list">
               {connections.slice(0, 3).map(connection => {
-                const name = connection.name || connection.host;
-                const host = connection.host.includes(":") && !connection.host.startsWith("[") ? `[${connection.host}]` : connection.host;
-                const address = `${connection.username}@${host}:${connection.port}`;
+                const { name, address } = sshDisplay(connection);
                 const connecting = connectingId === connection.id;
                 return (
                   <button key={connection.id} type="button" className="terminal-picker-host" disabled={Boolean(connectingId)} aria-label={`连接 ${name}`} aria-busy={connecting || undefined} title={`${name} · ${address}`} onClick={() => onConnect(connection)}>

@@ -634,6 +634,8 @@ export interface SshConnection {
    */
   proxyJumpId: string;
   wake?: WakeConfig;
+  /** 仅供展示。系统解析后的地址，不用作连接配置或凭据来源。 */
+  wakeEndpoint?: { host: string; port: number };
   /** 端口转发规则（后端总会返回；可选只是为了新建表单不必带它）。 */
   forwards?: ForwardRule[];
   /** 什么时候自动开启这条连接的端口转发。 */

@@ -60,3 +60,24 @@ it("删除必须经过行内确认，菜单项本身只请求确认", async () =
   const confirm = [...container.querySelectorAll("button")].find(button => button.textContent === "确认删除")!;
   await act(async () => confirm.click()); expect(props.onConfirmDelete).toHaveBeenCalledOnce();
 });
+
+it("Wake 只展示和复制当前解析的地址，未就绪不显示保存的旧地址", async () => {
+  const wake = { workspace_id: "cloud", wake_base_url: "https://wake.example.org", host_key: "public", wake_auth: "sshsig-v1" } as const;
+  const saved = { ...conn, wake };
+  await render({ conn: saved });
+  expect(container.querySelector(".terminal-connection-host")?.textContent).toBe("连接时获取地址");
+  expect(container.innerHTML).not.toContain(conn.host);
+  const active = { ...saved, wakeEndpoint: { host: "192.0.2.88", port: 2222 } };
+  await render({ conn: active });
+  expect(container.querySelector(".terminal-connection-host")?.textContent).toBe("192.0.2.88:2222");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  try {
+    await act(async () => container.querySelector<HTMLButtonElement>(".terminal-connection-more")!.click());
+    await act(async () => menuItem("复制连接地址").click());
+    expect(writeText).toHaveBeenCalledWith("dev@192.0.2.88:2222");
+    expect(active.host).toBe("192.0.2.10");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

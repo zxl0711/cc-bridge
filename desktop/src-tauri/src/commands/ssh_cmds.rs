@@ -75,8 +75,17 @@ pub struct SshCheckResult {
 #[derive(Debug, Serialize)]
 pub struct SshConnectionList {
     pub enabled: bool,
-    pub connections: Vec<SshConnection>,
+    pub connections: Vec<SshConnectionView>,
     pub groups: Vec<String>,
+}
+
+// The runtime address must never be serialized into saved credentials or exports.
+#[derive(Debug, Serialize)]
+pub struct SshConnectionView {
+    #[serde(flatten)]
+    connection: SshConnection,
+    #[serde(rename = "wakeEndpoint", skip_serializing_if = "Option::is_none")]
+    wake_endpoint: Option<crate::wake_display::DisplayEndpoint>,
 }
 
 /// `ssh_sftp_list` 的单条远程文件/目录条目。
@@ -326,8 +335,6 @@ mod terminal_startup_tests {
     }
 }
 
-/// 探测系统 ssh 路径（不抛错，缺失返回 None）。
-///
 /// Windows：先 `System32\OpenSSH\ssh.exe`，回退 `SysWOW64\OpenSSH\ssh.exe`
 /// （旧 Win10 / Server / 精简镜像可能只在其一）。
 /// macOS / Linux：永远自带 `/usr/bin/ssh`。
@@ -391,77 +398,16 @@ fn ssh_candidates() -> Vec<PathBuf> {
     v
 }
 
-/// 单个候选的探测等待上限。健康 ssh 的 `-V` 是毫秒级，给到 1.5s 已极端宽松。
-///
-/// 仅 Windows 探测链路使用；Unix 侧 `find_ssh` 直接走 `/usr/bin/ssh`，
-/// 编译期裁掉后本常量不可达，放行 dead_code（Windows 侧仍保持 lint 活跃）。
-#[cfg_attr(not(windows), allow(dead_code))]
-const SSH_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+#[cfg(any(windows, test))]
+#[path = "ssh_detection.rs"]
+mod detection;
 
-/// 全部候选的探测总预算。候选集合里含 PATH 里的每个目录，数量不可控，
-/// 必须给个整体上界（见 `find_ssh` 的说明）。
-///
-/// 仅 Windows 探测链路使用（同 `SSH_PROBE_TIMEOUT`，Unix 侧放行 dead_code）。
-#[cfg_attr(not(windows), allow(dead_code))]
-const SSH_PROBE_TOTAL_BUDGET: Duration = Duration::from_millis(3000);
-
-/// 探测某个 ssh **是否真能执行**（`exists()` 远远不够，见 `ssh_candidates` 注释）。
-///
-/// `-V` 是最轻的自检：不联网、不读 config、不等终端，健康程序立刻返回 0。
-/// 🔴 必须带 `CREATE_NO_WINDOW`：Tauri 是 GUI 进程，起控制台子程序会闪黑框。
-/// 🔴 必须有超时：`status()` 会一直等到子进程退出，遇上「启动就挂住」的坏程序
-/// （安全软件拦截的常见形态）会把调用线程永久堵死——宁可判它不可用。
-///
-/// `overall` 是调用方给的总预算，取它与「现在 + 单候选上限」中更早的那个作截止时间。
-#[cfg(windows)]
-fn ssh_runnable(path: &Path, overall: Instant) -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = std::process::Command::new(path);
-    cmd.arg("-V")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let deadline = (Instant::now() + SSH_PROBE_TIMEOUT).min(overall);
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => return st.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => return false,
-        }
-    }
-}
-
-/// 按顺序挑第一个**既存在又能执行**的候选。
-///
-/// 这次的线上故障就出在这个循环里：旧实现只判 `exists()`，于是「文件在、但执行
-/// 即 exit 255 零输出」的 ssh 被当成可用程序，连接全程黑屏且报「进程过早退出」。
-/// 抽成纯函数是为了把它测住——`exists` / `runnable` / `expired` 全由调用方注入，
-/// 断言不依赖本机装了哪些 ssh（CI 上也跑得动）。
-///
-/// - 同一路径只探测一次（PATH 里同一目录重复出现很常见）
-/// - `expired()` 为真时立刻收手，剩下的候选不再探测（避免总耗时不可控）
-///
-/// Unix 侧 `find_ssh` 不走候选探测（直接用 `/usr/bin/ssh`），本函数在 lib
-/// target 不可达；测试 target 全平台都在用它（见本文件测试模块），
-/// 故只对非 Windows 放行 dead_code，Windows 侧保持 lint 活跃。
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Preserve candidate order, skip broken clients and share a total deadline.
+#[cfg(any(windows, test))]
 fn pick_runnable(
     candidates: impl IntoIterator<Item = PathBuf>,
     exists: impl Fn(&Path) -> bool,
-    runnable: impl Fn(&Path) -> bool,
+    mut runnable: impl FnMut(&Path) -> bool,
     expired: impl Fn() -> bool,
 ) -> Option<PathBuf> {
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -475,57 +421,32 @@ fn pick_runnable(
         if runnable(&cand) {
             return Some(cand);
         }
-        // 存在但跑不起来：继续找下一个候选，别把坏程序当成「已安装」。
-        #[cfg(debug_assertions)]
-        eprintln!("[SSH] 跳过不可执行的 ssh={:?}", cand);
     }
     None
 }
 
-/// 探测可用的 ssh 路径（不抛错，一个都不可用返回 None）。
-///
-/// Windows：按 `ssh_candidates` 顺序挑第一个**能执行**的
-/// （旧 Win10 / Server / 精简镜像可能只在其中一个目录）。
-/// macOS / Linux：永远自带 `/usr/bin/ssh`。
-///
-/// 结果缓存：探测要起子进程（约几十毫秒），`ssh_check` / 连接 / 传输都会反复问，
-/// 不缓存等于每次交互都多一次进程创建。代价是「用户修好 ssh 后需重启应用」。
-///
-/// 🔴 调用方都是 async 上下文（`ssh_check` / `ssh_connect` / SFTP），这里的阻塞会
-/// 占住 tokio 工作线程，所以整个探测必须**有总预算**：候选再多、再异常也不能
-/// 累计成十几秒卡顿。超预算直接放弃剩余候选（判不可用，报错比卡死好）。
-pub(super) fn find_ssh() -> Option<PathBuf> {
+pub(crate) fn detect_ssh() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
-        use std::sync::OnceLock;
-        static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
-        CACHE
-            .get_or_init(|| {
-                let deadline = Instant::now() + SSH_PROBE_TOTAL_BUDGET;
-                let picked = pick_runnable(
-                    ssh_candidates(),
-                    |p| p.exists(),
-                    |p| ssh_runnable(p, deadline),
-                    || Instant::now() >= deadline,
-                );
-                #[cfg(debug_assertions)]
-                if let Some(p) = &picked {
-                    eprintln!("[SSH] 选用 ssh={:?}", p);
-                }
-                picked
-            })
-            .clone()
+        static CACHE: std::sync::LazyLock<detection::DetectionCache> =
+            std::sync::LazyLock::new(Default::default);
+        detection::detect(&CACHE, ssh_candidates)
     }
     #[cfg(not(windows))]
     {
         let p = PathBuf::from("/usr/bin/ssh");
-        if p.exists() {
-            Some(p)
-        } else {
-            // 兜底：交给 PATH 解析（CommandBuilder::new("ssh") 会用系统 shell 找）。
-            None
-        }
+        Ok(if p.exists() { p } else { "ssh".into() })
     }
+}
+
+pub(super) async fn detect_ssh_async() -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(detect_ssh)
+        .await
+        .map_err(|_| "OpenSSH 检测任务未完成，请重试".to_string())?
+}
+
+pub(super) fn find_ssh() -> Option<PathBuf> {
+    detect_ssh().ok()
 }
 
 /// 解析连接凭据为「待自动填充的密码 / 密码短语」。
@@ -639,9 +560,21 @@ pub(super) struct SshLink {
 }
 
 fn same_login(a: &SshConnection, b: &SshConnection) -> bool {
+    a.host == b.host && a.port == b.port && same_credentials(a, b)
+}
+
+// Do not reuse a live transport for a different endpoint. Only comparisons
+// with the *saved* address of a pinned workspace may ignore host and port.
+fn same_saved_identity(a: &SshConnection, b: &SshConnection) -> bool {
+    if a.wake.is_some() && b.wake.is_some() {
+        same_credentials(a, b)
+    } else {
+        same_login(a, b)
+    }
+}
+
+fn same_credentials(a: &SshConnection, b: &SshConnection) -> bool {
     a.id == b.id
-        && a.host == b.host
-        && a.port == b.port
         && a.wake == b.wake
         && a.username == b.username
         && a.auth_type == b.auth_type
@@ -665,10 +598,7 @@ impl SshLink {
 
     pub(super) fn same_workspace_login(&self, other: &Self) -> bool {
         if self.pin.is_some() && other.pin.is_some() {
-            let mut resolved = self.conn.clone();
-            resolved.host.clone_from(&other.conn.host);
-            resolved.port = other.conn.port;
-            return same_login(&resolved, &other.conn);
+            return same_saved_identity(&self.conn, &other.conn);
         }
         self.same_login(other)
     }
@@ -680,10 +610,7 @@ impl SshLink {
             let Some(saved) = config.ssh_connections.iter().find(|c| c.id == self.conn.id) else {
                 return false;
             };
-            let mut resolved = self.conn.clone();
-            resolved.host.clone_from(&saved.host);
-            resolved.port = saved.port;
-            return saved.wake.is_some() && same_login(&resolved, saved);
+            return saved.wake.is_some() && same_saved_identity(&self.conn, saved);
         }
         Self::from_config(config, &self.conn.id).is_ok_and(|current| current.same_login(self))
     }
@@ -743,8 +670,7 @@ impl SshLink {
             None => None,
             Some(j) => {
                 // ProxyCommand 里跑的是 **ssh**（即使外层是 scp），所以这里取的是 ssh 路径。
-                let ssh = find_ssh()
-                    .ok_or_else(|| "未检测到系统 OpenSSH 客户端，无法经跳板机连接".to_string())?;
+                let ssh = detect_ssh()?;
                 Some(crate::ssh_proxy::proxy_command_value(&ssh, j)?)
             }
         };
@@ -1314,7 +1240,7 @@ pub(super) async fn run_stable_setup(
     if script.1.len() > 32 * 1024 {
         return Err("接入检查结果较多，请选择一个项目后重新检查。".into());
     }
-    let ssh = find_ssh().ok_or("未检测到系统 OpenSSH 客户端")?;
+    let ssh = detect_ssh()?;
     let creds = resolve_connect_secrets(link, &state.data_dir, password, passphrase)?;
     let args = stable_setup_args(link, script.0);
     tokio::task::spawn_blocking(move || {
@@ -1723,31 +1649,18 @@ pub(super) fn spawn_capture(
 /// 可用性检测：面板进「终端」Tab 时调用，决定是否展示安装指引降级卡片。
 #[tauri::command]
 pub async fn ssh_check() -> Result<SshCheckResult, String> {
-    match find_ssh() {
-        Some(path) => Ok(SshCheckResult {
+    Ok(match detect_ssh_async().await {
+        Ok(path) => SshCheckResult {
             available: true,
             path: Some(path.to_string_lossy().into_owned()),
             install_hint: None,
-        }),
-        None => {
-            #[cfg(windows)]
-            let install_hint = Some(
-                "未找到**可执行**的 OpenSSH 客户端。若系统已安装 OpenSSH，则其程序可能已损坏或被安全软件拦截。\n\
-                 修复方式（管理员 PowerShell）：\n\
-                 Remove-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0\n\
-                 Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0\n\
-                 或安装 Git for Windows（自带可用的 ssh）后重启本应用。"
-                    .to_string(),
-            );
-            #[cfg(not(windows))]
-            let install_hint = Some("未检测到 /usr/bin/ssh，请安装 OpenSSH 客户端。".to_string());
-            Ok(SshCheckResult {
-                available: false,
-                path: None,
-                install_hint,
-            })
-        }
-    }
+        },
+        Err(reason) => SshCheckResult {
+            available: false,
+            path: None,
+            install_hint: Some(reason),
+        },
+    })
 }
 
 /// 读取 SSH 配置（开关 + 连接列表）给前端展示。
@@ -1758,7 +1671,14 @@ pub async fn ssh_list_connections(
     let config = state.config.read().await;
     Ok(SshConnectionList {
         enabled: config.ssh_enabled,
-        connections: config.ssh_connections.clone(),
+        connections: config
+            .ssh_connections
+            .iter()
+            .map(|connection| SshConnectionView {
+                wake_endpoint: state.wake_display.get(connection),
+                connection: connection.clone(),
+            })
+            .collect(),
         groups: super::ssh_group_cmds::group_names(&config),
     })
 }
@@ -1899,7 +1819,7 @@ async fn save_ssh_connection(state: &AppState, args: SshSaveArgs) -> Result<SshC
     }
     // 转发规则、自动开启偏好和名称也走这里；它们不改变隧道启动时固定的服务器或凭据。
     let identity_changed = if let Some(slot) = existing {
-        let changed = !same_login(slot, &conn);
+        let changed = !same_saved_identity(slot, &conn);
         *slot = conn.clone();
         changed
     } else {
@@ -1918,6 +1838,7 @@ async fn save_ssh_connection(state: &AppState, args: SshSaveArgs) -> Result<SshC
     // 每次重连前校验登录身份（`login_still_current`），不一致就停住提示重开，
     // 而不是放它拿旧信息无限重连。
     if identity_changed {
+        state.wake_display.forget(&conn.id);
         if let Some(op) = state.stable_operations.get(&conn.id) {
             op.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -2026,6 +1947,7 @@ pub async fn ssh_delete_connection(
         &serde_json::to_value(&config.ssh_connections).unwrap(),
     )?;
     // 连接都删了，它的 SFTP helper 会话没必要再占着服务器的 MaxSessions。
+    state.wake_display.forget(&id);
     state.drop_ssh_helper(&id);
     let runtime_id = crate::stable_connect::runtime_id(&id);
     state.halt_ssh_tunnel(&id);
@@ -2094,9 +2016,21 @@ pub async fn ssh_connect(
         return Err("SSH 终端未启用，请先在设置中开启".into());
     }
 
+    // Resolve the local client before a possibly billable wake request.
+    let ssh_path = detect_ssh_async().await?;
     // 2) 取连接配置 + 解析跳板机。
-    let intent = if args.wake { crate::wake::Intent::Connect } else { crate::wake::Intent::Passive };
-    let link = resolve_link(state.inner(), &args.connection_id, intent, args.passphrase.as_deref()).await?;
+    let intent = if args.wake {
+        crate::wake::Intent::Connect
+    } else {
+        crate::wake::Intent::Passive
+    };
+    let link = resolve_link(
+        state.inner(),
+        &args.connection_id,
+        intent,
+        args.passphrase.as_deref(),
+    )
+    .await?;
     let conn = link.conn.clone();
     let login = args.login_mode;
     if login.is_some() && args.startup.is_some() {
@@ -2104,14 +2038,13 @@ pub async fn ssh_connect(
     }
     let startup = match login {
         Some(mode) => Some(mode.command()),
-        None => args.startup.as_ref().map(terminal_startup_command).transpose()?.flatten(),
+        None => args
+            .startup
+            .as_ref()
+            .map(terminal_startup_command)
+            .transpose()?
+            .flatten(),
     };
-
-    // 3) 解析 ssh 路径（理论上前端已用 ssh_check 拦过，这里再守一层）。
-    let ssh_path = find_ssh().ok_or_else(|| {
-        "未检测到系统 OpenSSH 客户端，无法连接。请在 Windows 可选功能中启用「OpenSSH 客户端」"
-            .to_string()
-    })?;
 
     // 4) 凭据解析：密码 / 密码短语（仅此刻在内存出现明文，用过即丢）。
     // 下面两个字段会被 move 进这次解析，而文件通道的预热（见函数末尾）又需要同一份
@@ -2599,22 +2532,40 @@ pub(super) async fn resolve_link(
         None => None,
     };
     let path = PathBuf::from(&saved.key_path);
-    let key = tokio::task::spawn_blocking(move || russh::keys::load_secret_key(&path, secret.as_deref()))
-        .await.map_err(|_| "无法读取本机设备密钥")?
-        .map_err(|_| "无法解锁本机设备密钥，请检查私钥及密码短语")?;
+    let key =
+        tokio::task::spawn_blocking(move || russh::keys::load_secret_key(&path, secret.as_deref()))
+            .await
+            .map_err(|_| "无法读取本机设备密钥")?
+            .map_err(|_| "无法解锁本机设备密钥，请检查私钥及密码短语")?;
     let credential = Credential::SshKey(&key);
+    let started = Instant::now();
     let result = if intent == Intent::Connect {
-        client.resolve(&credential, Intent::Connect).await?
+        client.resolve(&credential, Intent::Connect).await
     } else {
-        client.status(&credential).await?
+        client.status(&credential).await
     };
+    let changed = {
+        let cfg = state.config.read().await;
+        if !cfg.ssh_enabled
+            || !cfg
+                .ssh_connections
+                .iter()
+                .find(|c| c.id == id)
+                .is_some_and(|c| same_login(&saved, c))
+        {
+            return Err("连接配置已修改，请重新连接".into());
+        }
+        state
+            .wake_display
+            .update(id, config, started, result.as_ref().ok())
+    };
+    if changed {
+        state.notify_wake_address();
+    }
+    let result = result?;
     let Resolution::Ready(endpoint) = result else {
         return Err(format!("Wake 工作空间尚未就绪：{result:?}，请主动连接"));
     };
-    let (current, _) = load_link_parts(state, id).await?;
-    if !same_login(&saved, &current) {
-        return Err("连接配置已修改，请重新连接".into());
-    }
     let mut conn = saved;
     conn.host = endpoint.host;
     conn.port = endpoint.port;
@@ -2774,7 +2725,7 @@ pub async fn ssh_sftp_get(
         )
         .await;
     }
-    let _ = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let _ = detect_ssh()?;
     let scp_path =
         find_scp().ok_or_else(|| "未检测到系统 scp 客户端（OpenSSH 客户端缺失）".to_string())?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
@@ -2926,7 +2877,7 @@ pub async fn ssh_sftp_put(
         )
         .await;
     }
-    let _ = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let _ = detect_ssh()?;
     let scp_path =
         find_scp().ok_or_else(|| "未检测到系统 scp 客户端（OpenSSH 客户端缺失）".to_string())?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
@@ -3119,7 +3070,7 @@ pub async fn ssh_sftp_mkdir(
     }
     let link = fetch_link(&state, &connection_id).await?;
     let conn = &link.conn;
-    let ssh_path = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let ssh_path = detect_ssh()?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     let remote_cmd = format!("mkdir -p {}", shell_quote(&path));
     // D 方案：russh 长连接优先（`mkdir -p` 语义已在 russh 侧对齐）。
@@ -3158,7 +3109,7 @@ pub async fn ssh_sftp_remove(
     }
     let link = fetch_link(&state, &connection_id).await?;
     let conn = &link.conn;
-    let ssh_path = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let ssh_path = detect_ssh()?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     let remote_cmd = format!("rm -rf {}", shell_quote(&path));
     // D 方案：russh 长连接优先（`rm -rf` 的递归语义已在 russh 侧用显式栈对齐）。
@@ -3315,7 +3266,7 @@ async fn rename_via_fallback(
     }
     let link = fetch_link(state, connection_id).await?;
     let conn = &link.conn;
-    let ssh_path = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let ssh_path = detect_ssh()?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     let remote_cmd = rename_remote_cmd(from, to, overwrite);
     // D 方案：russh 长连接优先（条目级 rename；EXDEV 留给下面的 mv）。

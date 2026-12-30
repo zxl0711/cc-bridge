@@ -17,7 +17,7 @@ use tauri::State;
 
 use super::forward_takeover::RunningForward;
 use super::ssh_cmds::{
-    find_ssh, resolve_connect_secrets, run_via_helper, spawn_capture_off_runtime, ssh_base_args,
+    detect_ssh, resolve_connect_secrets, run_via_helper, spawn_capture_off_runtime, ssh_base_args,
     SshLink,
 };
 use crate::db::{get_config_value, set_config_value};
@@ -177,7 +177,7 @@ pub async fn relay_deploy_config(
         deploy_config_json(&base_url, &token, model.as_deref().unwrap_or(DEFAULT_MODEL));
     let script = deploy_script(&config_json, &svc_override);
 
-    let ssh_path = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let ssh_path = detect_ssh()?;
     // Reuse one-time credentials only for the same SSH login.
     let existing =
         RunningForward::capture(state, &runtime_id)?.filter(|running| running.same_login(&link));

@@ -1,4 +1,4 @@
-import type { WakeConfig } from "./types";
+import type { SshConnection, WakeConfig } from "./types";
 
 export function parseWakeWorkspace(raw: string): { host: string; port: number; username: string; wake: WakeConfig } {
   if (raw.length > 8192) throw new Error("配置文件过大");
@@ -18,3 +18,15 @@ export function parseWakeWorkspace(raw: string): { host: string; port: number; u
   return { host, port, username, wake: { workspace_id, wake_base_url, host_key, wake_auth } };
 }
 
+
+/** Wake 的导入地址可能早已失效。仅展示当前进程收到的可用地址。 */
+export function sshDisplay(conn: SshConnection) {
+  const endpoint = conn.wake ? conn.wakeEndpoint : conn;
+  const fallback = "连接时获取地址";
+  const name = conn.name || conn.wake?.workspace_id || conn.host;
+  if (!endpoint) return { name, host: fallback, address: fallback, copy: null };
+  const { host, port } = endpoint;
+  const formatted = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const address = `${conn.username}@${formatted}:${port}`;
+  return { name, host: port === 22 ? host : `${formatted}:${port}`, address, copy: address };
+}

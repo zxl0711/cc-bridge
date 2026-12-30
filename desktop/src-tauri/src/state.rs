@@ -259,6 +259,7 @@ pub struct AppState {
     pub ssh_session_added: tokio::sync::Notify,
     /// 端口转发。key=connection_id（一条连接一个转发进程），与终端会话互不影响。
     pub ssh_tunnels: DashMap<String, SshTunnel>,
+    pub(crate) wake_display: crate::wake_display::WakeDisplay,
     // An explicit stop must survive the gap between a takeover and its rollback.
     pub(crate) ssh_tunnel_stops: DashMap<String, u64>,
     /// Claims and process replacement must be atomic across manual and managed starts.
@@ -450,6 +451,19 @@ pub(crate) fn is_virtual_adapter_ip(ip: &str) -> bool {
 }
 
 impl AppState {
+    // Only the GUI build has an AppHandle. Tests can read the new list directly.
+    pub(crate) fn notify_wake_address(&self) {
+        #[cfg(feature = "notifications")]
+        if let Some(app) = self
+            .app_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            let _ = app.emit("ssh-wake-address-changed", ());
+        }
+    }
+
     pub fn new(db: Connection, config: BridgeConfig, data_dir: PathBuf) -> Self {
         Self::with_mobile_runtime(
             db,
@@ -515,6 +529,7 @@ impl AppState {
             ssh_sessions: DashMap::new(),
             ssh_session_added: tokio::sync::Notify::new(),
             ssh_tunnels: DashMap::new(),
+            wake_display: Default::default(),
             ssh_tunnel_stops: DashMap::new(),
             ssh_tunnel_start_lock: Mutex::new(()),
             relay_tunnel_lock: Mutex::new(()),

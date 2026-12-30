@@ -19,8 +19,9 @@ use tauri::{AppHandle, Emitter, State};
 
 use super::relay_tunnel_cmds;
 use super::ssh_cmds::{
-    find_ssh, load_link_parts, resolve_link, passphrase_prompt_in, password_prompt_in, prompt_tail,
-    resolve_connect_secrets, ssh_base_args, strip_ansi, SshLink, CREDENTIAL_FILL_WINDOW,
+    detect_ssh, load_link_parts, passphrase_prompt_in, password_prompt_in, prompt_tail,
+    resolve_connect_secrets, resolve_link, ssh_base_args, strip_ansi, SshLink,
+    CREDENTIAL_FILL_WINDOW,
 };
 use super::ssh_tunnel_process::{self as process, GuardRun, Output};
 use super::ssh_tunnel_wait::{wait_to_reconnect, BLIND_TRIES};
@@ -457,11 +458,14 @@ pub(super) async fn restore_chat_tunnel(
     if !state.mcp_running.load(Ordering::SeqCst) {
         return Ok(None);
     }
-    if !config.ssh_enabled
-        || !link.matches_saved_config(&config)
-        || crate::stable_connect::fingerprint(&config, &link.conn.id) != saved.fingerprint
-    {
-        return Err("MCP 接入配置已变化，请从接入页检查。".into());
+    if !config.ssh_enabled || !link.matches_saved_config(&config) {
+        return Err("SSH 已关闭或登录信息已修改，请核对服务器后重新连接。".into());
+    }
+    if crate::stable_connect::fingerprint(&config, &link.conn.id) != saved.fingerprint {
+        return Err(
+            "MCP 接入配置已变化，请在「连接 → 隧道连接」中核对服务器，再点「核对并更新配置」。"
+                .into(),
+        );
     }
     let runtime_id = crate::stable_connect::runtime_id(&link.conn.id);
     let rules = vec![crate::stable_connect::rule(saved.port, &config)];
@@ -605,7 +609,7 @@ pub(super) async fn start_owned_tunnel(
         }
         return Ok(());
     }
-    find_ssh().ok_or("未检测到系统 OpenSSH 客户端，无法开启端口转发")?;
+    detect_ssh()?;
     let original = super::forward_takeover::RunningForward::capture(&state, &runtime_id)?;
     // 🔴 先登记再动进程：下面任何一步失败，外层 restore 都要能认出「这条连接
     // 原来跑的是什么」。曾经登记放在 start_plan 成功之后，中途失败时 map 已空、
@@ -680,7 +684,7 @@ pub(super) async fn start_plan(
     password: Option<String>,
     passphrase: Option<String>,
 ) -> Result<TunnelStatus, String> {
-    let ssh = find_ssh().ok_or("未检测到系统 OpenSSH 客户端，无法开启端口转发")?;
+    let ssh = detect_ssh()?;
     let managed = id == crate::stable_connect::runtime_id(&link.conn.id);
     if managed
         && (rules.len() != 1 || rules[0].kind != ForwardKind::Remote || rules[0].listen_port == 0)

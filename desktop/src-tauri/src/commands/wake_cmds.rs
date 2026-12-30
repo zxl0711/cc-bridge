@@ -13,9 +13,15 @@ pub struct WakeDevice {
 }
 
 async fn generate_device(data_dir: &Path) -> Result<WakeDevice, String> {
-    let ssh = super::ssh_cmds::find_ssh().ok_or("请先安装系统 OpenSSH 客户端")?;
-    let keygen = ssh.with_file_name(if cfg!(windows) { "ssh-keygen.exe" } else { "ssh-keygen" });
-    let dir = data_dir.join("wake-devices").join(uuid::Uuid::new_v4().to_string());
+    let ssh = super::ssh_cmds::detect_ssh_async().await?;
+    let keygen = ssh.with_file_name(if cfg!(windows) {
+        "ssh-keygen.exe"
+    } else {
+        "ssh-keygen"
+    });
+    let dir = data_dir
+        .join("wake-devices")
+        .join(uuid::Uuid::new_v4().to_string());
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
