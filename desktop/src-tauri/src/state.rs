@@ -36,6 +36,7 @@ pub struct CwdSession {
 /// 持续推本会话专属的 `ssh_output_<hex>` 事件给前端，writer 接收前端键入，child 为 ssh 进程。
 /// `master` 仅用于 `set_size`（窗口缩放）；writer 自身即 PTY stdin 通道。
 pub struct SshSession {
+    pub connection_id: String,
     pub label: String,
     pub output: Arc<crate::ssh_output::OutputFlow>,
     pub startup_ready: Arc<AtomicBool>,
@@ -81,6 +82,8 @@ pub struct SshTunnel {
     /// 托管隧道的远端监听身份（恢复凭据）。只有正常停止时才用它清凭据，
     /// 见 [`SshTunnel::release_receipt`]。
     pub(crate) guard: Option<Arc<crate::ssh_tunnel_guard::ManagedGuard>>,
+    // An on-demand tunnel lives as long as at least one remote chat holds this lease.
+    pub(crate) chat_lease: StdMutex<Option<Arc<()>>>,
 }
 
 impl SshTunnel {
@@ -242,6 +245,11 @@ pub struct AppState {
     // 后台命令注册表（run_command background=true 时登记）。v1 没有独立的定时回收任务，
     // 已结束的 handle 会一直占位直到 stop_command 显式移除或达到并发上限被拒绝新建。
     pub running_commands: DashMap<String, RunningCommand>,
+    // Once a remote workspace is configured, keep the stricter MCP policy
+    // until process exit. Removing a saved connection must not weaken an
+    // already-established reverse tunnel or a connected MCP client.
+    pub(crate) remote_mcp_policy: AtomicBool,
+    pub(crate) remote_mcp_operations: Arc<RwLock<()>>,
     // 会话级 cwd 持久化存储（默认关）。key=opaque session_id，value=已校验的 cwd + 最后活跃时间。
     // 与 path_locks 同源使用 DashMap；空闲回收见 `gc_cwd_sessions`。
     pub cwd_sessions: DashMap<String, CwdSession>,
@@ -481,6 +489,7 @@ impl AppState {
             relay_listen,
             crate::relay::config::DEFAULT_PORT,
         ));
+        let remote_mcp_policy = !config.ssh_connections.is_empty();
         Self {
             db: Mutex::new(db),
             config: RwLock::new(config),
@@ -500,6 +509,8 @@ impl AppState {
             storage: crate::storage_maintenance::StorageRuntime::default(),
             service_control: StdMutex::new(crate::commands::ServiceControl::default()),
             running_commands: DashMap::new(),
+            remote_mcp_policy: AtomicBool::new(remote_mcp_policy),
+            remote_mcp_operations: Arc::new(RwLock::new(())),
             cwd_sessions: DashMap::new(),
             ssh_sessions: DashMap::new(),
             ssh_session_added: tokio::sync::Notify::new(),
@@ -628,6 +639,19 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Release idle chat transports while preserving open terminals and file transfers.
+    pub fn gc_remote_claude(&self) {
+        self.cc
+            .reap_idle_remote(|connection_id| self.remote_tools_busy(connection_id));
+    }
+
+    pub(crate) fn remote_tools_busy(&self, connection_id: &str) -> bool {
+        !self.ssh_transfers.is_empty()
+            || self.ssh_sessions.iter().any(|terminal| {
+                terminal.connection_id == connection_id && terminal.exited.is_none()
+            })
     }
 
     /// 关掉某个连接的 helper（连接被删 / helper 坏了时调）。
@@ -923,6 +947,14 @@ impl AppState {
             crate::security::path::canonicalize_roots(allowed_roots);
     }
 
+    /// A saved SSH connection activates the remote MCP policy for this process.
+    pub(crate) fn requires_remote_mcp_policy(&self, config: &BridgeConfig) -> bool {
+        if !config.ssh_connections.is_empty() {
+            self.remote_mcp_policy.store(true, Ordering::SeqCst);
+        }
+        self.remote_mcp_policy.load(Ordering::SeqCst)
+    }
+
     /// 读缓存（工具层白名单校验用，零重复 canonicalize）。
     pub fn cached_roots(&self) -> Vec<PathBuf> {
         self.canonicalized_roots.lock().unwrap().clone()
@@ -934,6 +966,29 @@ mod tests {
     use super::*;
     use crate::mcp::tools::output_clip::Capture;
     use crate::mcp::tools::testutil::make_state;
+
+    #[tokio::test]
+    async fn remote_mcp_policy_cannot_downgrade_when_connection_is_removed() {
+        let (state, _dir) = make_state(|_| {});
+        let mut config = state.config.write().await;
+        assert!(!state.requires_remote_mcp_policy(&config));
+        config.ssh_connections.push(crate::config::SshConnection::default());
+        assert!(state.requires_remote_mcp_policy(&config));
+        config.ssh_connections.clear();
+        assert!(state.requires_remote_mcp_policy(&config));
+    }
+
+    #[test]
+    fn remote_mcp_file_and_shell_locks_are_mutually_exclusive() {
+        let (state, _dir) = make_state(|_| {});
+        let file = state.remote_mcp_operations.try_read().unwrap();
+        assert!(state.remote_mcp_operations.clone().try_write_owned().is_err());
+        drop(file);
+        let shell = state.remote_mcp_operations.clone().try_write_owned().unwrap();
+        assert!(state.remote_mcp_operations.try_read().is_err());
+        drop(shell);
+        assert!(state.remote_mcp_operations.try_read().is_ok());
+    }
 
     #[test]
     fn ssh_exit_with_stalled_output_does_not_stay_online() {
@@ -955,6 +1010,7 @@ mod tests {
         state.ssh_sessions.insert(
             "dead".into(),
             SshSession {
+                connection_id: String::new(),
                 label: "dead".into(),
                 output: Arc::default(),
                 startup_ready: Arc::new(AtomicBool::new(true)),
@@ -1098,6 +1154,7 @@ mod tests {
             thread: StdMutex::new(None),
             restart: None,
             guard: Some(guard),
+            chat_lease: StdMutex::new(None),
         }
     }
 

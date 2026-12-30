@@ -270,7 +270,9 @@ jobs:
   # publish 的 `needs` 卡住。
   check-macos:
     name: Rust check + test (macOS)
-    runs-on: macos-latest
+    # Explicit standard runner: macos-latest repeatedly cancelled before startup
+    # on this fork; macos-15 also passes server CI.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -282,6 +284,9 @@ jobs:
       - name: clippy (与 Windows 侧同等严格)
         run: cargo clippy --all-targets --no-default-features -- -D warnings
         working-directory: desktop/src-tauri
+      - name: Check desktop features (including local command approval)
+        run: cargo check --locked
+        working-directory: desktop/src-tauri
       # 真实跑测试，而不只是编译。cc-bridge 的核心是 MCP HTTP 服务与命令执行，
       # 这两块**不依赖 GUI**，完全能在 CI 的 mac 上验证：sh -c 真实执行、
       # 会话 cwd 捕获（pwd 写文件再读回）、进程树杀灭、文件工具、审计、SQLite。
@@ -290,6 +295,98 @@ jobs:
       - name: cargo test（真实执行，非仅编译）
         run: cargo test --no-default-features
         working-directory: desktop/src-tauri
+
+      # Manual dispatch or the fork's own development PR produces a separate, unsigned-for-updater
+      # app for Mac acceptance only; no tag, release or signing secret required.
+      - uses: actions/setup-node@v5
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'feat/native-wake-v1' && github.event.pull_request.head.repo.full_name == github.repository)
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+      - name: Build isolated Mac acceptance app
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'feat/native-wake-v1' && github.event.pull_request.head.repo.full_name == github.repository)
+        working-directory: desktop
+        run: |
+          test "$(uname -m)" = "arm64"
+          npm ci
+          npm install @tauri-apps/cli-darwin-arm64 --no-save
+          npm run prebuild
+          npx tauri build --ci --bundles app --config "$(pwd)/src-tauri/tauri.acceptance.conf.json"
+          APP="src-tauri/target/release/bundle/macos/CC Bridge Preview.app"
+          codesign --verify --deep --strict "$APP"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = "com.zxl0711.ccbridge.preview"
+          EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")"
+          test "$(lipo -archs "$APP/Contents/MacOS/$EXECUTABLE")" = "arm64"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" cc-bridge-mac-acceptance.zip
+          shasum -a 256 cc-bridge-mac-acceptance.zip > cc-bridge-mac-acceptance.zip.sha256
+      - uses: actions/upload-artifact@v5
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'feat/native-wake-v1' && github.event.pull_request.head.repo.full_name == github.repository)
+        with:
+          name: cc-bridge-mac-acceptance-${{ github.sha }}
+          path: |
+            desktop/cc-bridge-mac-acceptance.zip
+            desktop/cc-bridge-mac-acceptance.zip.sha256
+          retention-days: 7
+
+  # Portable Windows build for acceptance only. No installer on purpose: the NSIS
+  # hooks open 7823 on every firewall profile and replace upstream's rule.
+  # Needs no tag, release or signing secret.
+  acceptance-windows:
+    name: Windows acceptance build (portable x64)
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'feat/native-wake-v1' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.100.0
+      # See the env note at the top: sccache exceeds the Windows command-line limit.
+      - name: Disable sccache
+        shell: bash
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+      - name: Build isolated Windows acceptance app
+        working-directory: desktop
+        shell: bash
+        run: |
+          npm ci
+          npm install @tauri-apps/cli-win32-x64-msvc --no-save
+          npm run prebuild
+          npx tauri build --ci --no-bundle --config src-tauri/tauri.acceptance.conf.json
+      - name: Verify and package
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'src-tauri/target/release/cc-bridge-desktop.exe'
+          $product = (Get-Item $exe).VersionInfo.ProductName
+          if ($product -ne 'CC Bridge Preview') { throw "Unexpected product name: $product" }
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 4)
+          if ($machine -ne 0x8664) { throw "Not an x64 executable: $machine" }
+          $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+          if (-not $text.Contains('com.zxl0711.ccbridge.preview')) { throw 'Preview identifier missing' }
+          $dir = 'CC Bridge Preview'
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item $exe "$dir/CC Bridge Preview.exe"
+          $zip = 'cc-bridge-windows-acceptance.zip'
+          Compress-Archive -Path $dir -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD/$zip.sha256", "$hash  $zip`n")
+      - uses: actions/upload-artifact@v5
+        with:
+          name: cc-bridge-windows-acceptance-${{ github.sha }}
+          path: |
+            desktop/cc-bridge-windows-acceptance.zip
+            desktop/cc-bridge-windows-acceptance.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
 
   # ── release 编译预热（只在 main push）──────────────────────────────────────
   # 为什么必须在 main 上预热：GitHub Actions 缓存的作用域是「当前 ref + 默认分支」，

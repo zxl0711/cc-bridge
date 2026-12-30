@@ -8,13 +8,36 @@ pub fn display_path(p: &Path) -> String {
 }
 
 /// 把一组 root 字符串 canonicalize 为 PathBuf 集合（缓存构建与原始函数共用，逻辑唯一来源）。
-/// 对每个 root：能解析就用 canonicalize 后的真实路径，失败（根不存在等）则 fallback 原路径，
-/// 与原 `resolve_safe_path` 内联逻辑完全一致。
+/// 不存在、不可读或非目录的根不授予任何权限。
 pub(crate) fn canonicalize_roots(roots: &[String]) -> Vec<PathBuf> {
     roots
         .iter()
-        .map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| PathBuf::from(r)))
+        .filter_map(|r| std::fs::canonicalize(r).ok().filter(|p| p.is_dir()))
         .collect()
+}
+
+/// Do not expose app credentials or a whole home directory through a managed
+/// workspace. Explicit project authorization is still required by each tool.
+pub(crate) fn validate_managed_roots(
+    roots: &[String],
+    data_dir: &Path,
+    key_paths: impl IntoIterator<Item = String>,
+) -> Result<(), String> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from).ok_or("Cannot locate home directory")?;
+    let home = std::fs::canonicalize(home).map_err(|_| "Cannot resolve home directory")?;
+    let mut protected = vec![data_dir.to_path_buf(), home.join(".ssh"), home.join(".claude"),
+        home.join(".aws"), home.join(".codex")];
+    protected.extend(key_paths.into_iter().filter(|p| !p.is_empty()).map(PathBuf::from));
+    let protected: Vec<_> = protected.into_iter().map(|p|
+        std::fs::canonicalize(&p).unwrap_or(p)).collect();
+    for root in canonicalize_roots(roots) {
+        if home.starts_with(&root) ||
+            protected.iter().any(|p| p.starts_with(&root) || root.starts_with(p)) {
+            return Err("Managed workspaces require specific project directories, not home or credential directories".into());
+        }
+    }
+    Ok(())
 }
 
 pub fn resolve_safe_path(
@@ -35,7 +58,7 @@ pub fn resolve_safe_path(
 
 /// 缓存版：allowed_roots 已是预 canonicalize 的集合（来自 AppState 缓存），
 /// 避免每个工具调用都对所有 root 各做一次 stat 级 canonicalize。
-/// 语义与 `resolve_safe_path` 完全一致（roots 的 canonicalize/fallback 在缓存构建时已应用）。
+/// 语义与 `resolve_safe_path` 完全一致（roots 的 canonicalize 在缓存构建时已应用）。
 ///
 /// `exclude_patterns`：白名单排除规则（.mcpignore 式）。**只在白名单校验开启时生效**
 /// （排除是白名单的子特性：相对命中的根做匹配，关闭白名单后无根可相对，语义失效）。
@@ -48,37 +71,26 @@ pub fn resolve_safe_path_cached(
 ) -> Result<PathBuf, String> {
     let requested_path = PathBuf::from(requested);
 
-    // For existing paths, use canonicalize to resolve symlinks
-    let resolved = if requested_path.exists() {
-        std::fs::canonicalize(&requested_path)
-            .map_err(|e| format!("Failed to resolve path: {e}"))?
-    } else {
-        // For new paths (write operations), walk up to find existing ancestor
-        let mut ancestor = requested_path.clone();
-        loop {
-            if let Some(parent) = ancestor.parent() {
-                if parent.exists() {
-                    let real_parent = std::fs::canonicalize(parent)
-                        .map_err(|e| format!("Failed to resolve parent: {e}"))?;
-                    let remainder = requested_path
-                        .strip_prefix(parent)
-                        .map_err(|e| format!("Path prefix error: {e}"))?;
-                    // 修复：这个 remainder 是未经 canonicalize 的原始尾部，若含 `..`/`.` 组件，理论上可以穿越到
-                    // real_parent 之外、绕过后面 is_within 的前缀匹配。当前仅靠 Windows canonicalize 返回的 `\\?\`
-                    // verbatim 前缀让文件系统不解释 `..`“侥幸”挡住，一旦换成去前缀的 canonicalize（如 dunce）即可被利用。
-                    // 现显式拒绝，不依赖实现细节副作用。
-                    if contains_dotdot(remainder) {
-                        return Err(format!(
-                            "Path contains disallowed '..' or '.' component: {}",
-                            requested_path.display()
-                        ));
-                    }
-                    break real_parent.join(remainder);
+    // Inspect link metadata rather than exists(): a dangling link is not
+    // an absent path. Never append a missing tail through an unresolved link.
+    let mut ancestor = requested_path.as_path();
+    let resolved = loop {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let real = std::fs::canonicalize(ancestor)
+                    .map_err(|e| format!("Failed to resolve path: {e}"))?;
+                let remainder = requested_path.strip_prefix(ancestor)
+                    .map_err(|e| format!("Path prefix error: {e}"))?;
+                if contains_dotdot(remainder) {
+                    return Err("Path contains disallowed traversal components".into());
                 }
-                ancestor = parent.to_path_buf();
-            } else {
-                return Err("Cannot resolve path: no existing ancestor".into());
+                break if remainder.as_os_str().is_empty() { real } else { real.join(remainder) };
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = ancestor.parent().filter(|p| !p.as_os_str().is_empty())
+                    .ok_or("Cannot resolve path: no existing ancestor")?;
+            }
+            Err(e) => return Err(format!("Failed to inspect path: {e}")),
         }
     };
 
@@ -247,18 +259,22 @@ mod tests {
         assert!(!contains_dotdot(Path::new("secret.txt")));
     }
 
-    /// 回归：junction（目录联接）不能把路径解析骗到白名单根之外。
-    ///
-    /// 三条断言都来自实测，不是推断：
-    /// - **目标存在**的 junction：`parent.exists()` 为真 ⇒ 走 canonicalize 分支 ⇒
-    ///   链接被解掉、真实路径落在根外 ⇒ 拒绝；
-    /// - **悬空** junction（链接指向的目录还不存在）：`parent.exists()` 为假 ⇒ 祖先退回
-    ///   上一级，链接作为未规范化的 remainder 被原样拼进来 ⇒ 解析这一层会**放行**。
-    ///   但此时 `create_dir_all` 在链接目标处失败，字节根本落不下去；而攻击方一旦把
-    ///   目标建出来，链接就变成「目标存在」，解析立刻转为拒绝。两侧都堵住。
-    ///
-    /// 所以此处断言的是**最终效果**（解析拒绝，或解析放行但写不下去），而不是
-    /// 「解析一定拒绝」——后者在悬空期间本就不成立，硬断言会让测试变成假的。
+    #[cfg(unix)]
+    #[test]
+    fn dangling_links_fail_closed() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let link = root.join("dangling");
+        std::os::unix::fs::symlink(base.path().join("outside"), &link).unwrap();
+        let roots = vec![root.to_string_lossy().into_owned()];
+        for path in [link.clone(), link.join("new.txt")] {
+            assert!(resolve_safe_path(&path.to_string_lossy(), &roots, &[], true).is_err());
+        }
+        assert!(resolve_safe_path(&root.join("new.txt").to_string_lossy(), &roots, &[], true).is_ok());
+    }
+
+    /// Existing and dangling junctions must both be rejected.
     #[cfg(windows)]
     #[test]
     fn junction_cannot_escape_allowed_root() {
@@ -299,26 +315,14 @@ mod tests {
             "指向根外的 junction 必须被拒"
         );
 
-        // ② 悬空：允许解析放行，但绝不能让字节落到根外
+        // ② A dangling junction must not become an unchecked suffix.
         let ghost_target = base.join("ghost-target");
         let ghost = root.join("ghost");
         mk(&ghost, &ghost_target);
         let ghost_file = ghost.join("nested").join("escaped.txt");
-        if let Ok(p) = resolve_safe_path(
-            &ghost_file.to_string_lossy(),
-            std::slice::from_ref(&root_s),
-            &[],
-            true,
-        ) {
-            // 解析放行了 → 后续那一步必须失败，且根外不能长出任何东西
-            let _ = fs::create_dir_all(p.parent().unwrap());
-            let _ = fs::write(&p, b"escaped");
-            assert!(
-                !ghost_target.join("nested").join("escaped.txt").exists(),
-                "悬空 junction 不得让写入落到根外：{}",
-                p.display()
-            );
-        }
+        assert!(resolve_safe_path(
+            &ghost_file.to_string_lossy(), std::slice::from_ref(&root_s), &[], true,
+        ).is_err());
 
         // ③ 目标一旦被建出来，解析必须转为拒绝
         fs::create_dir_all(&ghost_target).unwrap();
@@ -456,3 +460,4 @@ mod tests {
         );
     }
 }
+

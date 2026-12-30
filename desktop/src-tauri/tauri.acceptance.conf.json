@@ -1,0 +1,13 @@
+{
+  "productName": "CC Bridge Preview",
+  "identifier": "com.zxl0711.ccbridge.preview",
+  "plugins": {
+    "updater": {
+      "active": false,
+      "endpoints": []
+    }
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false
+  }
+}

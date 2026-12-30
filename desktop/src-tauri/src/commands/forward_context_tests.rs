@@ -71,6 +71,7 @@ fn insert(
                 passphrase: StdMutex::new(None),
             })),
             guard: None,
+            chat_lease: None.into(),
         },
     );
     stop

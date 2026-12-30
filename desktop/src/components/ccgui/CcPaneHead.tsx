@@ -31,8 +31,9 @@ export function CcPaneHead({
   navigation,
   onDismissError,
   onDismissStderr,
-  onFind, onToggleSidebar, sidebarExpanded, compact, connectionStatus, unavailable, probing, onRetry, onSettings,
+  onFind, onToggleSidebar, sidebarExpanded, compact, connectionStatus, unavailable, probing, onRetry, onSettings, paneActive,
 }: {
+  paneActive?: boolean;
   onFind?: () => void;
   onToggleSidebar?: () => void;
   sidebarExpanded?: boolean;
@@ -46,7 +47,7 @@ export function CcPaneHead({
   view: CcView;
   /** 会话标题（侧栏那一行现算的结果）。导出 Markdown 的 H1 用它。 */
   title: string;
-  targets: { id: string; label: string }[];
+  targets: { id: string; label: string; wake?: boolean }[];
   targetId: string;
   onTargetChange: (id: string) => void;
   /** 换工作目录（会话条上的目录 chip）。当前值走 `bar.cwd`，不由这里传。 */
@@ -73,7 +74,7 @@ export function CcPaneHead({
   return (
     <>
       <SessionBar
-        onFind={onFind} onToggleSidebar={onToggleSidebar} sidebarExpanded={sidebarExpanded} compact={compact} connectionStatus={connectionStatus}
+        onFind={onFind} onToggleSidebar={onToggleSidebar} sidebarExpanded={sidebarExpanded} compact={compact} connectionStatus={connectionStatus} paneActive={paneActive}
         session={bar}
         messages={view.messages}
         resolved={view.resolved}
@@ -112,3 +113,4 @@ export function CcPaneHead({
     </>
   );
 }
+

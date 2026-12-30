@@ -4,10 +4,11 @@ import { Field } from "./SshAuthFields";
 import type { SshConnection } from "../../lib/types";
 
 export function SshJumpField({ form, connections, onChange }: { form: SshConnection; connections: SshConnection[]; onChange: (id: string) => void }) {
+  if (form.wake) return null;
   const options = [{ value: "", label: "不使用（直连）" }, ...connections.map(c => ({
     value: c.id, label: c.name || c.host,
     hint: c.id === form.id ? "不能选自己" : c.proxyJumpId ? "已配跳板，不可再作跳板" : `${c.username}@${c.host}:${c.port}`,
-    disabled: c.id === form.id || !!c.proxyJumpId,
+    disabled: c.id === form.id || !!c.proxyJumpId || !!c.wake,
   }))];
   return <div className="ssh-jump-field"><Field label="跳板机"><Combobox className="ssh-jump-combobox" ariaLabel={`跳板机：${options.find(o => o.value === form.proxyJumpId)?.label ?? form.proxyJumpId}`} fullWidth value={form.proxyJumpId} options={options} onChange={onChange}/></Field></div>;
 }

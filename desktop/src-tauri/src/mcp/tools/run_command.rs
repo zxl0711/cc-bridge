@@ -23,6 +23,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::security;
 use crate::state::{AppState, CwdSession, RunningCommand};
 
+#[path = "managed_shell.rs"]
+mod managed;
+
 // 子进程创建标志的选型理由（实际使用处见下方 spawn 点：
 // `CREATE_NO_WINDOW.0 | CREATE_NEW_PROCESS_GROUP.0`）。
 // 注：这段原本是 `SPAWN_FLAGS` 常量的文档，常量改成内联后注释成了孤儿并错挂到
@@ -168,6 +171,10 @@ pub async fn handle(args: RunCommandArgs, state: &Arc<AppState>) -> Result<Value
             该功能等同于授予远程调用方任意代码执行权限，请确认风险后再开启。"
                 .to_string(),
         );
+    }
+    if state.requires_remote_mcp_policy(&config) {
+        drop(config);
+        return managed::run(args, state).await;
     }
     // 命令安全策略校验（④P0-1）：在解析 cwd / spawn 之前先按 shell 语法分词、切子命令、
     // 逐子命令做破坏性操作检测（Layer 1，常开）。语法感知——引号内的危险串不误拦、
@@ -842,6 +849,7 @@ fn hand_off_to_background(
         notify_command_complete,
         Some(kill_at),
         cleanup_file,
+        None,
     );
     let secs = ctx.started_at.elapsed().as_secs();
     let limit_secs = kill_at.saturating_duration_since(ctx.started_at).as_secs();
@@ -1068,6 +1076,7 @@ fn spawn_background(
         notify_command_complete,
         None,
         cwd_capture_file,
+        None,
     );
     Ok(text_result(&json!({ "handle": handle_id, "pid": pid })))
 }
@@ -1101,6 +1110,7 @@ fn register_background(
     notify_command_complete: bool,
     kill_at: Option<Instant>,
     cleanup_file: Option<PathBuf>,
+    sandbox_dir: Option<Box<dyn Send>>,
 ) -> String {
     let BgPipes {
         stdout: stdout_buf,
@@ -1147,6 +1157,10 @@ fn register_background(
             };
             match status {
                 Some(s) => {
+                    if sandbox_dir.is_some() {
+                        // Do not leave detached project processes after the approved shell exits.
+                        let _ = child_for_wait.lock().unwrap().start_kill();
+                    }
                     let elapsed_secs = started_at.elapsed().as_secs();
                     let code = s.code();
                     *exit_code_clone.blocking_lock() = code;
@@ -1192,6 +1206,7 @@ fn register_background(
         if let Some(f) = cleanup_file {
             let _ = std::fs::remove_file(f);
         }
+        drop(sandbox_dir);
     });
 
     let handle_id = format!("cmd_{:016x}", rand::random::<u64>());

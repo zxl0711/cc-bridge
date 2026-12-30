@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use super::relay_tunnel_cmds;
 use super::ssh_cmds::{
-    find_ssh, load_link_parts, passphrase_prompt_in, password_prompt_in, prompt_tail,
+    find_ssh, load_link_parts, resolve_link, passphrase_prompt_in, password_prompt_in, prompt_tail,
     resolve_connect_secrets, ssh_base_args, strip_ansi, SshLink, CREDENTIAL_FILL_WINDOW,
 };
 use super::ssh_tunnel_process::{self as process, GuardRun, Output};
@@ -310,7 +310,7 @@ async fn start_tunnel(
     if !config.ssh_enabled {
         return Err("SSH 终端未启用，请先在设置中开启".into());
     }
-    let (conn, jump) = load_link_parts(&state, &id).await?;
+    let (conn, _) = load_link_parts(&state, &id).await?;
     let context = super::forward_context_cmds::context_for(&config, &state, &conn, &conn.forwards);
     if let Some(conflict) = context.conflicts.first() {
         return Err(conflict.message.clone());
@@ -331,7 +331,10 @@ async fn start_tunnel(
         }
         return Err("这条连接还没有启用的转发规则".into());
     }
-    let link = SshLink::new(conn, jump)?;
+    let link = resolve_link(&state, &id, crate::wake::Intent::Passive, passphrase.as_deref()).await?;
+    if !link.matches_saved_config(&config) {
+        return Err("服务器登录配置已变化，请重新连接。".into());
+    }
     let original = super::forward_takeover::RunningForward::capture(&state, &id)?;
     let previous_login = original.as_ref().filter(|old| old.same_login(&link));
     let password = password
@@ -432,6 +435,123 @@ async fn wait_for_manual_listeners(
     .unwrap_or_else(|_| Err("等待监听确认超时".into()))
 }
 
+/// Restore the saved MCP route on the endpoint already resolved by the chat's Wake request.
+pub(super) async fn restore_chat_tunnel(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    link: &SshLink,
+) -> Result<Option<Arc<()>>, String> {
+    if link.pin.is_none() {
+        return Ok(None);
+    }
+    let start_guard = state.ssh_tunnel_start_lock.lock().await;
+    let config = state.config.read().await.clone();
+    let Some(saved) = config
+        .stable_connect
+        .connections
+        .iter()
+        .find(|saved| saved.connection_id == link.conn.id && saved.enabled)
+    else {
+        return Ok(None);
+    };
+    if !state.mcp_running.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
+    if !config.ssh_enabled
+        || !link.matches_saved_config(&config)
+        || crate::stable_connect::fingerprint(&config, &link.conn.id) != saved.fingerprint
+    {
+        return Err("MCP 接入配置已变化，请从接入页检查。".into());
+    }
+    let runtime_id = crate::stable_connect::runtime_id(&link.conn.id);
+    let rules = vec![crate::stable_connect::rule(saved.port, &config)];
+    let lease = state.ssh_tunnels.get(&runtime_id).map_or_else(
+        || Some(Arc::new(())),
+        |tunnel| {
+            tunnel
+                .chat_lease
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        },
+    );
+    let already_connecting = state.ssh_tunnels.get(&runtime_id).is_some_and(|tunnel| {
+        let status = tunnel.status.lock().unwrap_or_else(|p| p.into_inner());
+        status.state == TunnelState::Connecting
+            && owned_route_matches(state, &tunnel, &status, link, &rules)
+    });
+    if !already_connecting && !owned_tunnel_is_ready(state, &runtime_id, link, &rules) {
+        if state
+            .stable_operations
+            .get(&link.conn.id)
+            .is_some_and(|op| op.active.load(Ordering::SeqCst))
+        {
+            return Err("正在配置 MCP 隧道，请稍后再发送。".into());
+        }
+        start_plan(
+            app.clone(),
+            state.clone(),
+            runtime_id.clone(),
+            link.clone(),
+            rules.clone(),
+            None,
+            None,
+        )
+        .await?;
+        let tunnel = state
+            .ssh_tunnels
+            .get(&runtime_id)
+            .ok_or("MCP 隧道已停止。")?;
+        *tunnel.chat_lease.lock().unwrap_or_else(|p| p.into_inner()) = lease.clone();
+    }
+    let (status, stop) = state
+        .ssh_tunnels
+        .get(&runtime_id)
+        .map(|tunnel| (tunnel.status.clone(), tunnel.stop.clone()))
+        .ok_or("MCP 隧道已停止。")?;
+    drop(start_guard);
+    wait_for_manual_listeners(&status, &stop)
+        .await
+        .map_err(|error| {
+            format!(
+                "MCP 隧道未恢复：{}",
+                crate::stable_connect::friendly_error(&error, &config.token)
+            )
+        })?;
+    if !owned_tunnel_is_ready(state, &runtime_id, link, &rules) {
+        return Err("MCP 隧道端点已变化，请从接入页检查。".into());
+    }
+    Ok(lease)
+}
+
+/// A chat-created tunnel must release its SSH connection when its last chat exits.
+pub async fn gc_chat_tunnels(app: &AppHandle, state: &Arc<AppState>) {
+    let _start_guard = state.ssh_tunnel_start_lock.lock().await;
+    let expired: Vec<_> = state
+        .ssh_tunnels
+        .iter()
+        .filter_map(|tunnel| {
+            let connection = tunnel.key().strip_prefix("stable:")?;
+            let lease = tunnel.chat_lease.lock().unwrap_or_else(|p| p.into_inner());
+            (chat_lease_unused(lease.as_ref()) && !state.remote_tools_busy(connection))
+                .then(|| tunnel.key().clone())
+        })
+        .collect();
+    for id in expired {
+        let Some(connection_id) = id.strip_prefix("stable:") else {
+            continue;
+        };
+        if !state.remote_tools_busy(connection_id) && stop_and_release(state, &id).await {
+            let _ = app.emit(STATUS_EVENT, TunnelStatus::stopped(id.clone()));
+            super::stable_connect_cmds::changed(app, Some(connection_id));
+        }
+    }
+}
+
+fn chat_lease_unused(lease: Option<&Arc<()>>) -> bool {
+    lease.is_some_and(|lease| Arc::strong_count(lease) == 1)
+}
+
 /// Isolated runtime key: managing stable Claude access never stops the user's other forwarding rules.
 pub(super) async fn start_owned_tunnel(
     app: AppHandle,
@@ -471,11 +591,18 @@ pub(super) async fn start_owned_tunnel(
         return Err("隧道连接已暂停，请从接入卡恢复。".into());
     }
     drop(operation);
-    if !SshLink::from_config(&config, &link.conn.id)?.same_login(&link) {
+    if !link.matches_saved_config(&config) {
         return Err("服务器登录配置已变化，请重新接入。".into());
     }
     let runtime_id = crate::stable_connect::runtime_id(&link.conn.id);
     if owned_tunnel_is_ready(&state, &runtime_id, &link, &rules) {
+        if let Some(tunnel) = state.ssh_tunnels.get(&runtime_id).filter(|_| configuring) {
+            tunnel
+                .chat_lease
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+        }
         return Ok(());
     }
     find_ssh().ok_or("未检测到系统 OpenSSH 客户端，无法开启端口转发")?;
@@ -517,19 +644,33 @@ pub(super) fn owned_tunnel_is_ready(
         return false;
     };
     let status = tunnel.status.lock().unwrap_or_else(|p| p.into_inner());
-    !tunnel.stop.load(Ordering::SeqCst)
-        && status.state == TunnelState::Up
-        && status.rules.len() == rules.len()
-        && status.rules.iter().zip(rules).all(|(entry, rule)| {
-            entry.state == crate::ssh_tunnel::RuleState::Listening
-                && crate::forward_ownership::same_route(&entry.rule, rule)
-        })
-        && tunnel.restart.as_ref().is_some_and(|restart| {
-            SshLink::new(restart.connection.clone(), restart.jump.clone())
-                .is_ok_and(|original| original.same_login(link))
-        })
+    status.state == TunnelState::Up
+        && status
+            .rules
+            .iter()
+            .all(|entry| entry.state == crate::ssh_tunnel::RuleState::Listening)
+        && owned_route_matches(state, &tunnel, &status, link, rules)
 }
 
+fn owned_route_matches(
+    state: &AppState,
+    tunnel: &SshTunnel,
+    status: &TunnelStatus,
+    link: &SshLink,
+    rules: &[ForwardRule],
+) -> bool {
+    !tunnel.stop.load(Ordering::SeqCst)
+        && status.rules.len() == rules.len()
+        && status
+            .rules
+            .iter()
+            .zip(rules)
+            .all(|(entry, rule)| crate::forward_ownership::same_route(&entry.rule, rule))
+        && tunnel.restart.as_ref().is_some_and(|restart| {
+            SshLink::from_restart(restart, &state.data_dir)
+                .is_ok_and(|original| original.same_workspace_login(link))
+        })
+}
 pub(super) async fn start_plan(
     app: AppHandle,
     state: Arc<AppState>,
@@ -554,14 +695,11 @@ pub(super) async fn start_plan(
             .jump
             .as_ref()
             .map(|jump| (&jump.host, jump.port, &jump.username));
-        let scope = serde_json::to_vec(&(
-            &id,
-            &link.conn.host,
-            link.conn.port,
-            &link.conn.username,
-            route,
-        ))
-        .unwrap();
+        let scope = if let Some(pin) = &link.pin {
+            serde_json::to_vec(&(&id, pin.alias(), &link.conn.username)).unwrap()
+        } else {
+            serde_json::to_vec(&(&id, &link.conn.host, link.conn.port, &link.conn.username, route)).unwrap()
+        };
         Arc::new(ManagedGuard::new(
             &state.data_dir,
             &scope,
@@ -586,8 +724,9 @@ pub(super) async fn start_plan(
         // 同一份句柄也留在隧道本体上：停止时（`SshTunnel::release_receipt`）要靠它的
         // 身份确认盘上凭据是不是自己写的，才能安全删掉。
         guard: guard.clone(),
+        chat_lease: StdMutex::new(None),
     };
-    let plan = Plan {
+    let mut plan = Plan {
         id: id.clone(),
         link,
         ssh,
@@ -607,7 +746,7 @@ pub(super) async fn start_plan(
     // 监管线程拿走一份 clone：`shared` 后面还要读一次当前快照。
     let shared_in_thread = shared.clone();
     let handle =
-        std::thread::spawn(move || supervise(&app2, &plan, &stop, &shared_in_thread, &killer));
+        std::thread::spawn(move || supervise(&app2, &mut plan, &stop, &shared_in_thread, &killer));
     *tunnel.thread.lock().unwrap() = Some(handle);
     // 🔴 并发启动的兜底：两次 start 可能都越过上面的 `stop_and_wait` 才走到这里，
     // 后插入的会顶掉先插入的那条。被顶掉的监管线程再也等不到 stop 标志，ssh 进程
@@ -735,7 +874,7 @@ fn port_taken_stops_retry(managed: bool, reason: &str) -> bool {
 
 fn supervise(
     app: &AppHandle,
-    plan: &Plan,
+    plan: &mut Plan,
     stop: &Arc<AtomicBool>,
     status: &SharedStatus,
     killer: &StdMutex<Option<Killer>>,
@@ -748,7 +887,7 @@ fn supervise(
 
 fn supervise_loop(
     app: &AppHandle,
-    plan: &Plan,
+    plan: &mut Plan,
     stop: &Arc<AtomicBool>,
     status: &SharedStatus,
     killer: &StdMutex<Option<Killer>>,
@@ -858,6 +997,15 @@ fn supervise_loop(
             delay = RETRY_MIN;
             blind_tries.set(BLIND_TRIES);
         }
+        if plan.link.pin.is_some() {
+            // Never probe/reconnect to a stale dynamic IP. Wake refresh is GET
+            // only even when the network returns or the user retries a tunnel.
+            if !refresh_wake_link(app, plan, stop, status, delay) {
+                return;
+            }
+            delay = (delay * 2).min(RETRY_MAX);
+            continue;
+        }
         if !wait_to_reconnect(
             app,
             &plan.ssh,
@@ -869,6 +1017,46 @@ fn supervise_loop(
             &blind_tries,
         ) {
             return;
+        }
+        delay = (delay * 2).min(RETRY_MAX);
+    }
+}
+
+/// An interruptible passive refresh loop; a stopped server stays stopped.
+fn refresh_wake_link(
+    app: &AppHandle,
+    plan: &mut Plan,
+    stop: &AtomicBool,
+    status: &SharedStatus,
+    delay: Duration,
+) -> bool {
+    let mut delay = delay;
+    let mut reason = "等待 Wake 工作空间可用".to_owned();
+    loop {
+        publish(app, stop, status, |s| {
+            s.wait_for_retry(reason.clone(), crate::connection_access::now_ms(), delay.as_millis() as u64);
+            true
+        });
+        let until = Instant::now() + delay;
+        while Instant::now() < until {
+            if stop.load(Ordering::SeqCst) || !login_still_current(plan) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let Some(state) = plan.state.upgrade() else { return false; };
+        let passphrase = plan.passphrase.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match tauri::async_runtime::block_on(resolve_link(
+            &state, &plan.link.conn.id, crate::wake::Intent::Passive, passphrase.as_deref(),
+        )) {
+            Ok(link) => {
+                if stop.load(Ordering::SeqCst) || !plan.link.same_workspace_login(&link) {
+                    return false;
+                }
+                plan.link = link;
+                return true;
+            }
+            Err(error) => reason = error,
         }
         delay = (delay * 2).min(RETRY_MAX);
     }
@@ -891,8 +1079,7 @@ fn login_still_current(plan: &Plan) -> bool {
     {
         return false;
     }
-    SshLink::from_config(&config, &plan.link.conn.id)
-        .is_ok_and(|current| current.same_login(&plan.link))
+    plan.link.matches_saved_config(&config)
 }
 
 fn connected_for_retry(status: &TunnelStatus) -> bool {
@@ -1336,6 +1523,19 @@ mod tests {
     use super::*;
     use crate::config::{BridgeConfig, SshConnection};
     use std::io::Cursor;
+
+    #[test]
+    fn only_an_on_demand_tunnel_without_chats_can_be_reclaimed() {
+        assert!(!chat_lease_unused(None));
+        let tunnel = Arc::new(());
+        let first_chat = tunnel.clone();
+        let second_chat = tunnel.clone();
+        assert!(!chat_lease_unused(Some(&tunnel)));
+        drop(first_chat);
+        assert!(!chat_lease_unused(Some(&tunnel)));
+        drop(second_chat);
+        assert!(chat_lease_unused(Some(&tunnel)));
+    }
 
     #[tokio::test]
     async fn applying_a_live_group_requires_every_listener_to_bind() {

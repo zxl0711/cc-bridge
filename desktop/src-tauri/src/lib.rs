@@ -61,3 +61,8 @@ pub mod tray_shape;
 /// 托管隧道的本地转发中继：统计双向字节，供接入卡片展示实时流量。
 mod tunnel_traffic;
 pub mod utf8_stream;
+/// 可选、与云厂商无关的 Wake v1 协议客户端。
+pub mod wake;
+
+/// Wake SSH 主机公钥固定与 OpenSSH 严格配置。
+pub mod wake_ssh;

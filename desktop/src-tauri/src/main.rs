@@ -1136,8 +1136,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // G1 修复：套 spawn_supervised，panic 后自愈重启而非永久静默停止。
             {
                 let gc_state = app_state.clone();
+                let gc_app = app.handle().clone();
                 spawn_supervised("path_locks/cwd_sessions GC", move || {
                     let gc_state = gc_state.clone();
+                    let gc_app = gc_app.clone();
                     Box::pin(async move {
                         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
                         loop {
@@ -1148,6 +1150,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // D 方案：russh 长连接的兜底回收（主要释放是显式 drop）。
                             // 本就在 async 块里，直接 await，不必再套一层 spawn。
                             commands::gc_russh_sessions(&gc_state).await;
+                            let remote_state = gc_state.clone();
+                            if let Err(error) = tokio::task::spawn_blocking(move || {
+                                remote_state.gc_remote_claude();
+                            })
+                            .await
+                            {
+                                log::warn!("回收闲置远程 Claude 会话失败：{error}");
+                            }
+                            commands::gc_chat_tunnels(&gc_app, &gc_state).await;
                             // 手机已配对设备：全部令牌都过了 7 天的随手清掉，列表才不会越攒越长。
                             // try_lock：这一刻有人正好在读写设备表就跳过，下一轮再来。
                             if let Ok(conn) = gc_state.db.try_lock() {
@@ -1724,6 +1735,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::ssh_list_connections,
             commands::ssh_update_group,
             commands::ssh_save_connection,
+            commands::ssh_wake_generate_device,
+            commands::ssh_wake_prepare,
             commands::ssh_read_openssh_config,
             commands::ssh_probe_clients,
             commands::ssh_import_read,

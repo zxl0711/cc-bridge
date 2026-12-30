@@ -144,7 +144,7 @@ pub fn fingerprint(config: &BridgeConfig, id: &str) -> String {
             c.key_path.clone(),
         )
     };
-    let data = serde_json::json!([
+    let mut data = serde_json::json!([
         config.token,
         config.host,
         config.port,
@@ -154,6 +154,13 @@ pub fn fingerprint(config: &BridgeConfig, id: &str) -> String {
         jump.map(identity),
         config.device_id
     ]);
+    if let Some(wake) = connection.and_then(|c| c.wake.as_ref()) {
+        // Preserve ordinary SSH fingerprints exactly; pin changes invalidate
+        // managed configuration only for Wake workspaces.
+        if let Some(array) = data.as_array_mut() {
+            array.push(serde_json::json!(wake));
+        }
+    }
     format!("{:x}", Sha256::digest(data.to_string().as_bytes()))
 }
 

@@ -224,7 +224,10 @@ pub async fn stable_connect_start(
     }) {
         return Err("请先检查服务器上的原有接入，再继续配置。".into());
     }
-    let link = super::ssh_cmds::SshLink::from_config(&config, &connection_id)?;
+    let link = super::ssh_cmds::resolve_link(state.inner(), &connection_id, crate::wake::Intent::Passive, passphrase.as_deref()).await?;
+    if !link.matches_saved_config(&config) {
+        return Err("服务器登录配置已变化，请重新接入。".into());
+    }
     // 规划与真正建隧道必须用同一个端口：用户主动接入时以服务器分配的号为准备，
     // 后台恢复沿用已确认的号，否则 takeover 检查会对着一个不会被监听的端口做判断。
     // 服务器分配不出端口时返回 0，按「没分配」处理，与 candidate_ports 的过滤保持一致。
@@ -713,7 +716,7 @@ pub async fn autostart_stable_connections(app: AppHandle, state: Arc<AppState>) 
         if saved.fingerprint != stable::fingerprint(&config, &saved.connection_id) {
             continue;
         }
-        let Ok(link) = super::ssh_cmds::SshLink::from_config(&config, &saved.connection_id) else {
+        let Ok(link) = super::ssh_cmds::resolve_link(&state, &saved.connection_id, crate::wake::Intent::Passive, None).await else {
             continue;
         };
         let mut takeover = super::forward_takeover::Takeover::default();

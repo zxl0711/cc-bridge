@@ -218,6 +218,7 @@ mod tests {
         state.ssh_sessions.insert(
             "test".into(),
             SshSession {
+                connection_id: String::new(),
                 label: "test".into(),
                 output: Arc::default(),
                 startup_ready: Arc::new(true.into()),

@@ -603,6 +603,13 @@ export interface LanProbeItem {
 /* ─── SSH 终端（面板内交互终端，首版密码登录）─── */
 
 /** 一条 SSH 连接配置（与后端 `config.rs::SshConnection` 对应，camelCase）。 */
+export interface WakeConfig {
+  workspace_id: string;
+  wake_base_url: string;
+  host_key: string;
+  wake_auth: "sshsig-v1";
+}
+
 export interface SshConnection {
   id: string;
   name: string;
@@ -626,6 +633,7 @@ export interface SshConnection {
    * 只支持一跳（被引用的连接自身必须是直连）。
    */
   proxyJumpId: string;
+  wake?: WakeConfig;
   /** 端口转发规则（后端总会返回；可选只是为了新建表单不必带它）。 */
   forwards?: ForwardRule[];
   /** 什么时候自动开启这条连接的端口转发。 */

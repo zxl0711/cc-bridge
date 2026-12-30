@@ -41,7 +41,17 @@ pub async fn handle(_args: ListAllowedRootsArgs, state: &Arc<AppState>) -> Resul
                 break;
             }
             let rule_path = Path::new(root).join(file_name);
-            let metadata = match tokio::fs::metadata(&rule_path).await {
+            let resolved = match crate::security::path::resolve_safe_path_cached(
+                &rule_path.to_string_lossy(), &state.cached_roots(),
+                &config.exclude_patterns, config.whitelist_enabled,
+            ) {
+                Ok(path) => path,
+                Err(_) => continue,
+            };
+            if crate::security::extension::assert_extension_allowed(&resolved, &config.allowed_extensions).is_err() {
+                continue;
+            }
+            let metadata = match tokio::fs::metadata(&resolved).await {
                 Ok(m) => m,
                 Err(_) => continue,
             };
@@ -65,7 +75,7 @@ pub async fn handle(_args: ListAllowedRootsArgs, state: &Arc<AppState>) -> Resul
                     ),
                 }));
             } else {
-                let content = match tokio::fs::read_to_string(&rule_path).await {
+                let content = match tokio::fs::read_to_string(&resolved).await {
                     Ok(c) => c,
                     Err(_) => continue,
                 };
@@ -131,6 +141,18 @@ mod tests {
         assert_eq!(items[1]["file"].as_str(), Some("CLAUDE.md"));
         assert_eq!(items[0]["content"].as_str(), Some("# agents rules\n"));
         assert_eq!(items[0]["truncated"].as_bool(), Some(false));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rule_file_symlink_cannot_read_outside_project() {
+        let root = unique_subdir("rules-link");
+        let outside = unique_subdir("rules-outside");
+        let secret = outside.join("secret.md");
+        std::fs::write(&secret, "private").unwrap();
+        std::os::unix::fs::symlink(secret, root.join("AGENTS.md")).unwrap();
+        let info = run(&make_state(vec![root])).await;
+        assert!(info.get("projectInstructions").is_none());
     }
 
     /// 只有 CLAUDE.md（旧行为）：仍能内嵌，向后兼容。

@@ -1143,6 +1143,47 @@ pub async fn dispatch_tool(
     // 查找带前缀容错（见 resolve_tool_name），只读/写判断与分发都用解析后的真名。
     let tools = crate::mcp::tools::registry::all_tools();
     let spec = resolve_tool_name(name, tools).ok_or_else(|| format!("Unknown tool: {name}"))?;
+    // SSH and Wake workspaces share the local MCP listener/token. Apply one
+    // strict policy to all transports and nested batches, regardless of Wake.
+    let strict = {
+        let cfg = state.config.read().await;
+        let strict = state.requires_remote_mcp_policy(&cfg);
+        if strict {
+            if cfg.host != "127.0.0.1" || !cfg.whitelist_enabled {
+                return Err("Remote workspaces require loopback MCP and an enabled directory whitelist".into());
+            }
+            crate::security::path::validate_managed_roots(&cfg.allowed_roots, &state.data_dir,
+                cfg.ssh_connections.iter().map(|c| c.key_path.clone()))?;
+            if crate::security::path::canonicalize_roots(&cfg.allowed_roots) != state.cached_roots() {
+                return Err("Project directory changed; re-authorize it before continuing".into());
+            }
+            if spec.name == "remove_directory" && args.get("recursive").and_then(|v| v.as_bool()) == Some(true)
+                && !cfg.exclude_patterns.is_empty() {
+                return Err("Recursive removal is unavailable with directory exclusion rules".into());
+            }
+            if !matches!(spec.name,
+                "list_allowed_roots" | "list_directory" | "read_files" | "write_files" |
+                "edit_files" | "create_directory" | "remove_directory" | "delete_files" |
+                "move_files" | "copy_files" | "search_files" | "notebook_edit" |
+                "analyze_file" | "view_image" | "batch" | "change_sets" |
+                "run_command" | "wait_command" | "get_command_output" | "stop_command"
+            ) {
+                return Err(format!("Tool {} is unavailable for remote workspaces", spec.name));
+            }
+        }
+        strict
+    };
+    // Do not let remote file operations race a sandboxed command modifying
+    // directory entries. Batch delegates locking to each nested operation.
+    let _file_guard = if strict && !matches!(spec.name,
+        "batch" | "run_command" | "wait_command" | "get_command_output" | "stop_command"
+    ) {
+        Some(state.remote_mcp_operations.try_read()
+            .map_err(|_| "Wait for the local command to finish before accessing files")?)
+    } else {
+        None
+    };
+
     // 只读模式：拒绝一切写操作（默认关闭）。读取/列目录/搜索/分析不受影响。
     // 写工具集合由 registry 单一来源驱动（下方一次性缓存），不再硬编码常量，
     // 避免日后新增写工具只改 registry 漏改此处导致只读模式失效。
@@ -1511,6 +1552,32 @@ mod over_wire_tests {
             rate_limit_window_ms: 60_000,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_ssh_uses_strict_mcp_policy_even_after_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let data = temp.path().join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let mut cfg = test_config(&root);
+        cfg.ssh_connections.push(crate::config::SshConnection::default());
+        cfg.exclude_patterns = vec!["private".into()];
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let state = Arc::new(AppState::new(db, cfg, data));
+        assert!(super::dispatch_tool("mcp_list_servers", json!({}), &state)
+            .await.unwrap_err().contains("unavailable"));
+        assert!(super::dispatch_tool("remove_directory",
+            json!({"path": root, "recursive": true}), &state)
+            .await.unwrap_err().contains("exclusion"));
+        state.config.write().await.ssh_connections.clear();
+        assert!(super::dispatch_tool("mcp_list_servers", json!({}), &state)
+            .await.unwrap_err().contains("unavailable"));
+        let shell = state.remote_mcp_operations.clone().try_write_owned().unwrap();
+        assert!(super::dispatch_tool("list_allowed_roots", json!({}), &state)
+            .await.unwrap_err().contains("command to finish"));
+        drop(shell);
     }
 
     struct TestServer {

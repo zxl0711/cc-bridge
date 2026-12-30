@@ -931,6 +931,7 @@ pub(crate) fn stale_ssh_helper_ids(
                     || n.key_path != o.key_path
                     || n.auth_type != o.auth_type
                     || n.proxy_jump_id != o.proxy_jump_id
+                    || n.wake != o.wake
             }
         })
         .map(|o| o.id.clone())

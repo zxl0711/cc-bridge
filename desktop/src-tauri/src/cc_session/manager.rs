@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use rusqlite::Connection;
@@ -125,6 +126,7 @@ pub struct Shared {
     /// 所以「进程活着」只说明可以复用，不代表正在跑；拿它当忙碌判据会把
     /// 后续每一条消息都拒绝掉。
     turn_active: AtomicBool,
+    remote_idle_since: StdMutex<Option<Instant>>,
     /// 待批单：`request_id` → 工具原始入参（外加「能不能补 answers」的判据）。
     ///
     /// 🔴 存在这里是**为了不信任前端**：`allow` 必须把**完整入参**回给 CLI，
@@ -309,9 +311,18 @@ impl Shared {
     }
 
     pub fn set_turn_active(&self, on: bool) {
+        if on {
+            self.reset_remote_idle();
+        }
         self.cli_active.store(on, Ordering::SeqCst);
         self.turn_active.store(on, Ordering::SeqCst);
     }
+    fn reset_remote_idle(&self) {
+        if let Ok(mut since) = self.remote_idle_since.lock() {
+            *since = None;
+        }
+    }
+
     pub(super) fn refresh_input_activity(&self) {
         self.turn_active.store(
             self.cli_active.load(Ordering::SeqCst) || self.input_control.has_pending(),
@@ -320,6 +331,7 @@ impl Shared {
     }
 
     fn ask(&self, request_id: &str, accepts_answers: bool, input: &serde_json::Value) {
+        self.reset_remote_idle();
         if let Ok(mut g) = self.pending.lock() {
             g.insert(
                 request_id.to_string(),
@@ -528,14 +540,16 @@ pub struct TauriSink {
     shared: Arc<Shared>,
     /// 单调递增的事件序号，只用于日志排查「前端收到几条、丢没丢」。
     seen: AtomicU64,
+    _tunnel_lease: Option<Arc<()>>,
 }
 
 impl TauriSink {
-    pub fn new(app: AppHandle, shared: Arc<Shared>) -> Self {
+    pub fn new(app: AppHandle, shared: Arc<Shared>, tunnel_lease: Option<Arc<()>>) -> Self {
         Self {
             app,
             shared,
             seen: AtomicU64::new(0),
+            _tunnel_lease: tunnel_lease,
         }
     }
 
@@ -560,6 +574,11 @@ fn bookkeep(shared: &Shared, event: &CcEvent) {
             request_id, input, ..
         } => shared.ask(request_id, true, input),
         CcEvent::PermissionCancel { request_id } => shared.forget(request_id),
+        CcEvent::TaskUpdate { .. } | CcEvent::TaskSnapshot { .. }
+            if shared.active_task_count().ok() != Some(0) =>
+        {
+            shared.reset_remote_idle();
+        }
         // Startup idle and result may be reordered relative to a stdin write. Result/Exit settle turns.
         CcEvent::SessionState { running: true } => {
             shared.cli_active.store(true, Ordering::SeqCst);
@@ -570,6 +589,7 @@ fn bookkeep(shared: &Shared, event: &CcEvent) {
         CcEvent::TurnEnd { .. } | CcEvent::Exit { .. } => {
             shared.clear_pending();
             // 落定「这一轮跑完了」。**不能靠进程退出**：进程会活着等下一条消息。
+            shared.reset_remote_idle();
             shared.cli_active.store(false, Ordering::SeqCst);
             shared.refresh_input_activity();
             // 用量账：只有正常结束的 `TurnEnd` 带 `modelUsage`（`Exit` 是崩溃路径，
@@ -999,6 +1019,7 @@ impl CcSession {
             .task_control
             .observe(&mut CcEvent::Exit { code: None });
         self.steering_epoch.fetch_add(1, Ordering::SeqCst);
+        self.shared.reset_remote_idle();
         let run = Run::start(
             &launch.program,
             &launch.args,
@@ -1142,6 +1163,50 @@ impl CcSession {
             Err(e) => log::warn!("退出前落盘会话失败：{e}"),
         }
     }
+    /// Release just the transport. The chat and resume ID stay available for the next send.
+    fn reap_idle_remote(
+        &self,
+        now: Instant,
+        timeout: Duration,
+        connection_busy: &impl Fn(&str) -> bool,
+    ) -> bool {
+        let Ok(_target) = self.target_change.try_lock() else {
+            return false;
+        };
+        let Ok(mut live) = self.live.try_lock() else {
+            return false;
+        };
+        let facts = self.shared.facts();
+        if facts.connection_id.is_empty() || !live.as_ref().is_some_and(Transport::is_alive) {
+            return false;
+        }
+        let idle = {
+            let Ok(mut since) = self.shared.remote_idle_since.lock() else {
+                return false;
+            };
+            if self.shared.turn_active()
+                || !self
+                    .shared
+                    .pending
+                    .lock()
+                    .is_ok_and(|pending| pending.is_empty())
+                || self.shared.active_task_count().ok() != Some(0)
+                || self.shared.resume_id().is_none()
+                || connection_busy(&facts.connection_id)
+            {
+                *since = None;
+                return false;
+            }
+            now.saturating_duration_since(*since.get_or_insert(now)) >= timeout
+        };
+        if idle {
+            if let Some(mut transport) = live.take() {
+                transport.shutdown(Duration::from_secs(2));
+            }
+        }
+        idle
+    }
+
     /// 应用退出时收尾。宽限期短：用户已经关窗，多等没意义。
     pub fn shutdown(&self, grace: std::time::Duration) {
         if let Ok(mut guard) = self.live.lock() {
@@ -1297,6 +1362,14 @@ impl CcSessions {
         }
     }
 
+    pub(crate) fn reap_idle_remote(&self, connection_busy: impl Fn(&str) -> bool) {
+        const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+        let sessions: Vec<_> = self.map.iter().map(|entry| entry.value().clone()).collect();
+        for session in sessions {
+            session.reap_idle_remote(Instant::now(), IDLE_TIMEOUT, &connection_busy);
+        }
+    }
+
     /// 收尾全部会话。宽限期短：用户已经关窗，多等没意义。
     pub fn shutdown_all(&self, grace: std::time::Duration) {
         for r in self.map.iter() {
@@ -1405,6 +1478,68 @@ mod tests {
                 v.push(event);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_remote_transport_preserves_chat_and_respects_busy_state() {
+        let session = CcSession::new();
+        let shared = session.shared();
+        let sink = Arc::new(Collect::default());
+        session
+            .start(local_launch("/bin/cat", vec![], None), sink.clone())
+            .unwrap();
+        shared.set_resume_id("resume-me");
+        let timeout = Duration::from_secs(15 * 60);
+        let now = Instant::now();
+        let available = |_: &str| false;
+
+        // A local process stays warm. The same test transport simulates a remote chat below.
+        assert!(!session.reap_idle_remote(now, timeout, &available));
+        assert!(!session.reap_idle_remote(now + timeout, timeout, &available));
+        shared.set_facts(SessionFacts {
+            connection_id: "workspace".into(),
+            ..SessionFacts::default()
+        });
+        assert!(!session.reap_idle_remote(now, timeout, &available));
+
+        shared.set_turn_active(true);
+        assert!(!session.reap_idle_remote(now + timeout, timeout, &available));
+        shared.set_turn_active(false);
+        shared.ask("approval", false, &serde_json::json!({}));
+        assert!(!session.reap_idle_remote(now + timeout, timeout, &available));
+        shared.forget("approval");
+
+        let mut proto = super::super::proto::ProtoState::new();
+        for mut event in proto.feed(
+            r#"{"type":"system","subtype":"task_started","task_id":"background","run_id":"r1","task_type":"local_agent","patch":{"status":"running","is_backgrounded":true}}"#,
+        ) {
+            shared.task_control.observe(&mut event);
+        }
+        assert_eq!(shared.active_task_count().unwrap(), 1);
+        assert!(!session.reap_idle_remote(now + timeout, timeout, &available));
+        for mut event in proto.feed(
+            r#"{"type":"system","subtype":"task_updated","task_id":"background","patch":{"status":"completed"}}"#,
+        ) {
+            shared.task_control.observe(&mut event);
+        }
+
+        // An open SSH terminal or file transfer restarts the idle countdown.
+        let later = now + timeout;
+        assert!(!session.reap_idle_remote(later, timeout, &available));
+        assert!(!session.reap_idle_remote(later + timeout, timeout, &|id| id == "workspace"));
+        let unblocked = later + timeout;
+        assert!(!session.reap_idle_remote(unblocked, timeout, &available));
+        assert!(session.is_running());
+        assert!(session.reap_idle_remote(unblocked + timeout, timeout, &available));
+        assert!(!session.is_running());
+        assert_eq!(shared.resume_id().as_deref(), Some("resume-me"));
+
+        session
+            .start(local_launch("/bin/cat", vec![], None), sink)
+            .unwrap();
+        assert!(!session.reap_idle_remote(unblocked + timeout, timeout, &available));
+        session.shutdown(Duration::from_secs(2));
     }
 
     /// 通知正文显示工具与操作摘要，并提示回到对话处理。

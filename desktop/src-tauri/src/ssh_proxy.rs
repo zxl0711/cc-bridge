@@ -66,7 +66,7 @@ pub fn proxy_command_value(ssh: &Path, jump: &SshConnection) -> Result<String, S
     parts.push("-o".into());
     parts.push("ServerAliveCountMax=3".into());
     parts.push("-o".into());
-    parts.push("StrictHostKeyChecking=accept-new".into());
+    parts.push("StrictHostKeyChecking=yes".into());
     parts.push("-W".into());
     parts.push("%h:%p".into());
     parts.push(quote_arg(&format!("{}@{}", jump.username, jump.host))?);
@@ -272,7 +272,7 @@ mod tests {
             v,
             "\"C:/Windows/System32/OpenSSH/ssh.exe\" -p 2222 \
              -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-             -o StrictHostKeyChecking=accept-new -W %h:%p \"ops@bastion.corp.com\""
+             -o StrictHostKeyChecking=yes -W %h:%p \"ops@bastion.corp.com\""
                 .replace("             ", " ")
         );
         assert!(!v.contains("-i "));

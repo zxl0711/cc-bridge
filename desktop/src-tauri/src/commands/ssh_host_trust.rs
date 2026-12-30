@@ -25,6 +25,7 @@ pub(super) struct HostTrust {
     keygen: PathBuf,
     files: Vec<PathBuf>,
     algorithms: Vec<String>,
+    pin: Option<crate::wake_ssh::SshPin>,
 }
 
 fn host_token(host: &str, port: u16) -> String {
@@ -78,6 +79,14 @@ fn trust_file(
 
 impl HostTrust {
     pub(super) async fn resolve(link: &SshLink) -> Result<Self, String> {
+        if let Some(pin) = &link.pin {
+            return Ok(Self {
+                host: link.conn.host.clone(), port: link.conn.port,
+                alias: Some(pin.alias().to_owned()), check_ip: false,
+                keygen: PathBuf::new(), files: Vec::new(),
+                algorithms: vec!["ssh-ed25519".into()], pin: Some(pin.clone()),
+            });
+        }
         let ssh = find_ssh().ok_or_else(|| failed("请安装系统 OpenSSH 后再使用文件面板"))?;
         let keygen = ssh.with_file_name(if cfg!(windows) {
             "ssh-keygen.exe"
@@ -150,6 +159,7 @@ impl HostTrust {
                 .split(',')
                 .map(str::to_owned)
                 .collect(),
+            pin: None,
         })
     }
 
@@ -158,6 +168,9 @@ impl HostTrust {
         preferred: &[Algorithm],
         keys: &TrustedKeys,
     ) -> Vec<Algorithm> {
+        if keys.pin.is_some() {
+            return preferred.iter().filter(|algorithm| **algorithm == Algorithm::Ed25519).cloned().collect();
+        }
         preferred
             .iter()
             .filter(|algorithm| {
@@ -215,6 +228,9 @@ impl HostTrust {
     }
 
     pub(super) async fn for_peer(&self, peer: std::net::IpAddr) -> Result<TrustedKeys, String> {
+        if let Some(pin) = &self.pin {
+            return Ok(TrustedKeys { host: Vec::new(), ip: Vec::new(), pin: Some(pin.clone()) });
+        }
         let host = self
             .alias
             .clone()
@@ -234,6 +250,7 @@ impl HostTrust {
         Ok(TrustedKeys {
             host: host_entries,
             ip: ip_entries,
+            pin: None,
         })
     }
 }
@@ -242,6 +259,7 @@ impl HostTrust {
 pub(super) struct TrustedKeys {
     host: Vec<Entry>,
     ip: Vec<Entry>,
+    pin: Option<crate::wake_ssh::SshPin>,
 }
 
 fn matches_key(entry: &Entry, key: &PublicKey) -> bool {
@@ -253,6 +271,9 @@ impl TrustedKeys {
         let PublicKeyOrCertificate::PublicKey { key, .. } = server else {
             return false;
         };
+        if let Some(pin) = &self.pin {
+            return pin.verify(key);
+        }
         if self
             .host
             .iter()
@@ -289,6 +310,7 @@ mod tests {
         let mut trusted = TrustedKeys {
             host: vec![entry(&format!("server {KEY} original comment"))],
             ip: vec![],
+            pin: None,
         };
         assert!(trusted.accepts(&key));
         assert!(!trusted.accepts(&replaced));
@@ -302,6 +324,34 @@ mod tests {
         assert!(!trusted.accepts(&key));
         trusted.host.clear();
         assert!(!trusted.accepts(&key));
+    }
+
+    #[tokio::test]
+    async fn wake_pin_is_independent_of_ip_and_system_known_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::wake::WakeConfig {
+            workspace_id: "example".into(),
+            wake_base_url: "https://wake.example.org".into(),
+            host_key: KEY.into(),
+            wake_auth: crate::wake::AuthKind::SshSig,
+        };
+        let link = SshLink {
+            conn: crate::config::SshConnection {
+                host: "192.0.2.30".into(),
+                wake: Some(config.clone()),
+                ..Default::default()
+            },
+            jump: None,
+            proxy: None,
+            pin: Some(crate::wake_ssh::SshPin::prepare(dir.path(), &config).unwrap()),
+        };
+        let trust = HostTrust::resolve(&link).await.unwrap();
+        for peer in ["192.0.2.30", "192.0.2.31"] {
+            let known = trust.for_peer(peer.parse().unwrap()).await.unwrap();
+            assert!(known.accepts(&PublicKey::from_openssh(KEY).unwrap().into()));
+            assert!(!known.accepts(&PublicKey::from_openssh(REPLACEMENT).unwrap().into()));
+            assert_eq!(trust.trusted_algorithms(&[Algorithm::Ed25519], &known), [Algorithm::Ed25519]);
+        }
     }
 
     #[tokio::test]
@@ -334,6 +384,7 @@ mod tests {
             keygen,
             files: vec![file],
             algorithms: vec!["ssh-ed25519".into()],
+            pin: None,
         };
         let peer = "192.0.2.30".parse().unwrap();
         let known = trust.for_peer(peer).await.unwrap();

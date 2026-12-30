@@ -322,6 +322,7 @@ pub async fn handle(args: SearchFilesArgs, state: &Arc<AppState>) -> Result<Valu
     let max_file_size = config.max_file_size_bytes;
     // H6：把扩展名白名单也带进遍历，令内容搜索与 read_files 一样受其约束。
     let allowed_extensions = config.allowed_extensions.clone();
+    let allowed_paths = config.whitelist_enabled.then(|| (state.cached_roots(), config.exclude_patterns.clone()));
     drop(config);
 
     let name_matcher = args.name_pattern.as_deref().map(compile_glob).transpose()?;
@@ -430,6 +431,7 @@ pub async fn handle(args: SearchFilesArgs, state: &Arc<AppState>) -> Result<Valu
             max_file_size,
             allowed_extensions: &allowed_extensions,
             io_tracker: Some(&io_tracker),
+            authorized: allowed_paths.as_ref(),
             deadline,
         })
     })
@@ -721,6 +723,7 @@ struct WalkSpec<'a> {
     max_file_size: u64,
     allowed_extensions: &'a [String],
     io_tracker: Option<&'a Arc<AtomicU64>>,
+    authorized: Option<&'a (Vec<std::path::PathBuf>, Vec<String>)>,
     /// `None` = 不限时。
     deadline: Option<Duration>,
 }
@@ -743,6 +746,7 @@ pub fn walk_search_blocking(
         max_file_size,
         allowed_extensions: &[],
         io_tracker: None,
+        authorized: None,
         deadline: None, // 测试不限时：时长断言/结果数断言不该被墙钟抖动影响
     })
     .0
@@ -766,6 +770,7 @@ fn walk_search_blocking_tracked(spec: WalkSpec<'_>) -> (Vec<Value>, bool, bool) 
         max_file_size,
         allowed_extensions,
         io_tracker,
+        authorized,
         deadline,
     } = spec;
     let matches: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -785,7 +790,15 @@ fn walk_search_blocking_tracked(spec: WalkSpec<'_>) -> (Vec<Value>, bool, bool) 
     // 底层 ripgrep 的默认 VCS 排除名单（.git/.svn/.hg/.bzr/.jj/.sl）。老 SVN/Hg
     // 工程（如含数千 .svn-base 的目录）不再被整盘扫进去。
     let mut builder = ignore::WalkBuilder::new(root);
-    builder.hidden(false);
+    builder.hidden(false).follow_links(false);
+    if let Some((roots, excludes)) = authorized {
+        let roots = roots.clone();
+        let excludes = excludes.clone();
+        builder.filter_entry(move |entry| {
+            security::path::resolve_safe_path_cached(&entry.path().to_string_lossy(),
+                &roots, &excludes, true).is_ok()
+        });
+    }
     let mut override_builder = ignore::overrides::OverrideBuilder::new(root);
     let mut ov_ok = true;
     for pat in [
@@ -1624,6 +1637,7 @@ mod tests {
             max_file_size: 1_000_000,
             allowed_extensions: &[],
             io_tracker: None,
+            authorized: None,
             deadline: None, // 这条测的是 head_limit 截断，墙钟不该干扰断言
         });
         assert!(
@@ -1657,6 +1671,7 @@ mod tests {
             max_file_size: 1_000_000,
             allowed_extensions: &[],
             io_tracker: None,
+            authorized: None,
             deadline: None, // 同上
         });
         assert!(
@@ -1686,6 +1701,7 @@ mod tests {
             max_file_size: 1_000_000,
             allowed_extensions: &[],
             io_tracker: None,
+            authorized: None,
             deadline: None, // 这条测的是 head_limit 截断，墙钟不该干扰断言
         });
         assert!(!truncated, "命中数(3) < head_limit(100) 不应标记截断");
@@ -2255,6 +2271,7 @@ mod tests {
             max_file_size: 1_000_000,
             allowed_extensions: &[],
             io_tracker: None,
+            authorized: None,
             deadline: Some(Duration::ZERO),
         });
         assert!(timed_out, "到期必须置位 timed_out");
@@ -2275,6 +2292,7 @@ mod tests {
             max_file_size: 1_000_000,
             allowed_extensions: &[],
             io_tracker: None,
+            authorized: None,
             deadline: None,
         });
         assert!(!timed_out, "不限时不得置位 timed_out");

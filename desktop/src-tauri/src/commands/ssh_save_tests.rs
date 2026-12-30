@@ -34,6 +34,7 @@ fn register_tunnel(state: &AppState, id: String, rules: &[ForwardRule]) -> Arc<A
             thread: StdMutex::new(None),
             restart: None,
             guard: None,
+            chat_lease: None.into(),
         },
     );
     stop
